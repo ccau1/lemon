@@ -13,6 +13,8 @@ import { resolveDataDir } from "./config/datadir.js";
 import { getWorkspaceDb } from "./db/index.js";
 import { LlmService } from "./services/llm.js";
 import { WorkflowEngine } from "./services/workflow.js";
+import { WorkflowRegistry } from "./services/workflow-registry.js";
+import { CoordinatorService } from "./services/coordinator.js";
 import { ActionRunQueue } from "./services/action-run-queue.js";
 import { EventDispatcher } from "./services/event-dispatcher.js";
 import { ActionTriggerService } from "./services/action-trigger.js";
@@ -25,6 +27,7 @@ import { ticketRoutes } from "./routes/tickets.js";
 import { modelRoutes } from "./routes/models.js";
 import { configRoutes } from "./routes/config.js";
 import { workflowRoutes } from "./routes/workflow.js";
+import { workflowRegistryRoutes } from "./routes/workflows.js";
 import { testRoutes } from "./routes/test.js";
 import { actionRoutes } from "./routes/actions.js";
 import { themeRoutes } from "./routes/themes.js";
@@ -76,6 +79,11 @@ async function buildAndListenApp(options: ServerOptions, port: number) {
   }
 
   const llmService = new LlmService(modelRegistry, configManager);
+  const coordinatorService = new CoordinatorService(llmService);
+  const workflowRegistry = new WorkflowRegistry(
+    options.dataDir,
+    (id) => workspaceRegistry.get(id)?.path
+  );
 
   // One-time migration: move artifact data from old DB tables to ticket folders
   await migrateArtifactsToFiles(options.dataDir, workspaceRegistry, configManager);
@@ -98,6 +106,8 @@ async function buildAndListenApp(options: ServerOptions, port: number) {
 
   const eventDispatcher = new EventDispatcher(integrationRegistry);
   const workflowEngine = new WorkflowEngine(getDb, llmService, configManager, broadcast, workspaceRegistry, eventDispatcher);
+  workflowEngine.setWorkflowRegistry(workflowRegistry);
+  workflowEngine.setCoordinator(coordinatorService);
   const actionRunQueue = new ActionRunQueue(getDb, llmService, configManager, modelRegistry, workspaceRegistry);
 
   const actionTriggerService = new ActionTriggerService(
@@ -121,6 +131,7 @@ async function buildAndListenApp(options: ServerOptions, port: number) {
   await modelRoutes(app, { registry: modelRegistry, llm: llmService });
   await configRoutes(app, { manager: configManager });
   await workflowRoutes(app, { getDb, llm: llmService, engine: workflowEngine, configManager, broadcast, workspaceRegistry, dispatcher: eventDispatcher });
+  await workflowRegistryRoutes(app, { getDb, workflowRegistry });
   await testRoutes(app);
   await actionRoutes(app, { getDb, configManager, llm: llmService, modelRegistry, workspaceRegistry, actionRunQueue });
   await themeRoutes(app, { dataDir: options.dataDir });

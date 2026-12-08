@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import OpenAI from "openai";
-import type { ModelConfig, WorkflowStep } from "@lemon/shared";
+import type { ModelConfig } from "@lemon/shared";
 import { isCliProvider } from "@lemon/shared";
 import { getCliHandler } from "@lemon/shared/providers/cli-handlers";
 import { ModelRegistry } from "../config/model-registry.js";
@@ -14,21 +14,25 @@ export class LlmService {
     private configManager: ConfigManager
   ) {}
 
+  getModelById(id: string): ModelConfig | undefined {
+    return this.modelRegistry.get(id);
+  }
+
   async resolveModel(
     workspaceId: string,
     projectId: string,
-    step: WorkflowStep
-  ): Promise<ModelConfig | undefined> {
-    // 1. Check per-project/step override in workspace config
+    step: string
+  ): Promise<ModelConfig | undefined> {    // 1. Check per-project/step override in workspace config
     const overrides = this.configManager.resolve(workspaceId).stepModelOverrides[projectId];
-    if (overrides?.[step]) {
-      const m = this.modelRegistry.get(overrides[step]);
+    const overrideId = (overrides as Record<string, string | undefined> | undefined)?.[step];
+    if (overrideId) {
+      const m = this.modelRegistry.get(overrideId);
       if (m) return m;
     }
 
     // 2. Check workspace/default config for step
     const settings = this.configManager.resolve(workspaceId);
-    const defaultModelId = settings.defaultModels[step];
+    const defaultModelId = (settings.defaultModels as Record<string, string | undefined>)[step];
     if (defaultModelId) {
       const m = this.modelRegistry.get(defaultModelId);
       if (m) return m;

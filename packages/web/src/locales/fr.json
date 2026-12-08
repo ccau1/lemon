@@ -5,6 +5,7 @@
   "status.done": "terminé",
   "status.active": "actif",
   "status.awaiting_review": "en attente de révision",
+  "status.awaiting_input": "en attente de réponse",
   "status.queued": "en file d'attente",
   "status.running": "en exécution",
   "status.spec": "spécification",

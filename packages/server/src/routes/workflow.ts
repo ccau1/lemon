@@ -29,6 +29,7 @@ import {
   writeTicketState,
   readTicketConf,
   writeTicketConf,
+  readActivity,
 } from "../services/file-sync.js";
 
 const chatSchema = z.object({
@@ -121,6 +122,7 @@ export async function workflowRoutes(
     const body = z.object({
       title: z.string().min(1).optional(),
       description: z.string().optional(),
+      workflowId: z.string().nullable().optional(),
       autoApprove: z.record(z.enum(["spec", "plan", "tasks", "implement", "done"]), z.boolean()).optional(),
       triggers: z.record(z.string(), z.array(z.string())).optional(),
     }).parse(request.body);
@@ -137,6 +139,14 @@ export async function workflowRoutes(
     }
     const now = new Date().toISOString();
     const update: any = { title: body.title, description: body.description, updatedAt: now };
+    if (body.workflowId !== undefined) {
+      const current = await db.query.tickets.findFirst({ where: eq(tickets.id, id) });
+      if (current && (current as any).workflowId !== body.workflowId) {
+        update.workflowId = body.workflowId;
+        // Workflow changed mid-flight: downstream artifacts from current step are stale
+        if (ws) markDownstreamOutdated(ws.path, id, current.step);
+      }
+    }
     await db.update(tickets).set(update).where(eq(tickets.id, id));
     broadcast("ticket:updated", { workspaceId, ticketId: id });
     return { success: true };
@@ -388,16 +398,21 @@ export async function workflowRoutes(
     const { id } = request.params as { id: string };
     const { workspaceId, step } = request.query as { workspaceId?: string; step?: string };
     if (!workspaceId) return reply.status(400).send({ error: "workspaceId required" });
-    if (!step || !["spec", "plan", "tasks", "implement"].includes(step)) {
+    if (!step || !(step === "all" || ["spec", "plan", "tasks", "implement"].includes(step))) {
       return reply.status(400).send({ error: "valid step query param required" });
     }
     const db = getDb(workspaceId);
     const ticket = await db.query.tickets.findFirst({ where: eq(tickets.id, id) });
     if (!ticket) return reply.status(404).send({ error: "Ticket not found" });
-    const model = await llm.resolveModel(workspaceId, ticket.projectId, step as WorkflowStep);
-    if (!model) return reply.status(400).send({ error: "No model resolved for step" });
     const ws = workspaceRegistry.get(workspaceId);
     if (!ws) return reply.status(404).send({ error: "Workspace not found" });
+    // step=all returns the full team activity feed across all agent threads
+    if (step === "all") {
+      const thread = await getThreadMessages(ws.path, id);
+      return { modelId: null, thread };
+    }
+    const model = await llm.resolveModel(workspaceId, ticket.projectId, step as WorkflowStep);
+    if (!model) return reply.status(400).send({ error: "No model resolved for step" });
     const thread = await getThreadMessages(ws.path, id, model.id, step as WorkflowStep);
     return { modelId: model.id, thread };
   });
@@ -491,6 +506,43 @@ export async function workflowRoutes(
     await db.update(tickets).set({ state: "awaiting_review", status: "pending", updatedAt: now }).where(eq(tickets.id, id));
     broadcast("ticket:updated", { workspaceId, ticketId: id, step: "implement" });
     return { success: true };
+  });
+
+  fastify.get("/tickets/:id/activity", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const { workspaceId } = request.query as { workspaceId?: string };
+    if (!workspaceId) return reply.status(400).send({ error: "workspaceId required" });
+    const ws = workspaceRegistry.get(workspaceId);
+    if (!ws) return reply.status(404).send({ error: "Workspace not found" });
+    return { activity: readActivity(ws.path, id) };
+  });
+
+  fastify.post("/tickets/:id/answer", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const { workspaceId } = request.query as { workspaceId?: string };
+    if (!workspaceId) return reply.status(400).send({ error: "workspaceId required" });
+    const body = z.object({ answer: z.string().min(1) }).parse(request.body);
+    if (checkArchived(id)) return reply.status(400).send({ error: "Ticket is archived" });
+    try {
+      await engine.answerTicketQuestion(workspaceId, id, body.answer);
+    } catch (e: any) {
+      return reply.status(400).send({ error: e.message });
+    }
+    return { success: true };
+  });
+
+  fastify.post("/tickets/:id/steer", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const { workspaceId } = request.query as { workspaceId?: string };
+    if (!workspaceId) return reply.status(400).send({ error: "workspaceId required" });
+    const body = z.object({ message: z.string().min(1) }).parse(request.body);
+    if (checkArchived(id)) return reply.status(400).send({ error: "Ticket is archived" });
+    try {
+      const result = await engine.steerTicket(workspaceId, id, body.message);
+      return { success: true, ...result };
+    } catch (e: any) {
+      return reply.status(400).send({ error: e.message });
+    }
   });
 
   fastify.post("/tickets/:id/advance", async (request, reply) => {

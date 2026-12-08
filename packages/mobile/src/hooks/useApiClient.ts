@@ -111,6 +111,18 @@ export function buildApiClient(connection: Connection) {
         body: JSON.stringify(body),
       }) as Promise<{ content: string; model: string; thread: Array<{ role: string; content: string }> }>,
 
+    answerTicketQuestion: (workspaceId: string, ticketId: string, answer: string) =>
+      fetchJson(baseUrl, `/tickets/${ticketId}/answer?workspaceId=${encodeURIComponent(workspaceId)}`, {
+        method: "POST",
+        body: JSON.stringify({ answer }),
+      }),
+
+    steerTicket: (workspaceId: string, ticketId: string, message: string) =>
+      fetchJson(baseUrl, `/tickets/${ticketId}/steer?workspaceId=${encodeURIComponent(workspaceId)}`, {
+        method: "POST",
+        body: JSON.stringify({ message }),
+      }),
+
     updateTicket: (workspaceId: string, ticketId: string, body: { autoApprove?: Partial<Record<string, boolean>> }) =>
       fetchJson(baseUrl, `/tickets/${ticketId}?workspaceId=${encodeURIComponent(workspaceId)}`, {
         method: "PATCH",

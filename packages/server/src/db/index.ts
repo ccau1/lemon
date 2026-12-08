@@ -147,7 +147,7 @@ export function getWorkspaceDb(dataDir: string, workspaceId: string): DB {
   sqlite.exec(`UPDATE tickets SET state = 'done', status = 'done' WHERE step = 'done' AND (state != 'done' OR status != 'done')`);
   sqlite.exec(`UPDATE tickets SET status = 'error' WHERE state = 'error' AND status != 'error'`);
   sqlite.exec(`UPDATE tickets SET status = 'in_progress' WHERE state IN ('queued','running') AND status != 'in_progress'`);
-  sqlite.exec(`UPDATE tickets SET status = 'pending' WHERE state IN ('idle','awaiting_review','awaiting_actions','stopped') AND status NOT IN ('pending','done','error','in_progress')`);
+  sqlite.exec(`UPDATE tickets SET status = 'pending' WHERE state IN ('idle','awaiting_review','awaiting_actions','awaiting_input','stopped') AND status NOT IN ('pending','done','error','in_progress')`);
 
   // Repair: tickets incorrectly advanced to done despite task errors
   const doneTickets = sqlite.prepare("SELECT id FROM tickets WHERE step = 'done'").all() as Array<{ id: string }>;
@@ -177,6 +177,9 @@ export function getWorkspaceDb(dataDir: string, workspaceId: string): DB {
   }
   if (!ticketColumns2.some((c) => c.name === "external_source_id")) {
     sqlite.exec("ALTER TABLE tickets ADD COLUMN external_source_id TEXT");
+  }
+  if (!ticketColumns2.some((c) => c.name === "workflow_id")) {
+    sqlite.exec("ALTER TABLE tickets ADD COLUMN workflow_id TEXT");
   }
 
   dbCache.set(key, db);

@@ -8,6 +8,7 @@ import {
   ActivityIndicator,
   TouchableOpacity,
   RefreshControl,
+  TextInput,
 } from "react-native";
 import { useRoute, type RouteProp, useFocusEffect } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -57,6 +58,8 @@ export default function TicketDetailScreen() {
   const [activeStep, setActiveStep] = useState<DetailStep>("general");
   const [actionLoading, setActionLoading] = useState(false);
   const [commentOpen, setCommentOpen] = useState(false);
+  const [answerText, setAnswerText] = useState("");
+  const [steerText, setSteerText] = useState("");
   const [pendingStep, setPendingStep] = useState<WorkflowStep | null>(null);
   const [expandedTasks, setExpandedTasks] = useState<Set<string>>(new Set());
   const { buildClient } = useApiClient();
@@ -272,6 +275,34 @@ export default function TicketDetailScreen() {
     }
   };
 
+  const handleAnswer = async () => {
+    if (!answerText.trim()) return;
+    setActionLoading(true);
+    try {
+      await withClient((c) => c.answerTicketQuestion(workspaceId, ticketId, answerText.trim()));
+      setAnswerText("");
+      await load();
+    } catch (e: any) {
+      Alert.alert("Error", e.message || "Failed to send answer.");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleSteer = async () => {
+    if (!steerText.trim()) return;
+    setActionLoading(true);
+    try {
+      await withClient((c) => c.steerTicket(workspaceId, ticketId, steerText.trim()));
+      setSteerText("");
+      await load();
+    } catch (e: any) {
+      Alert.alert("Error", e.message || "Failed to steer.");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const toggleTaskExpand = (id: string) => {
     setExpandedTasks((prev) => {
       const next = new Set(prev);
@@ -338,6 +369,47 @@ export default function TicketDetailScreen() {
                   This ticket is awaiting review on the <Text style={{ fontWeight: "700" }}>{effectiveStep}</Text> step.
                 </Text>
                 <Button title="Go to Review" onPress={() => setActiveStep(effectiveStep)} />
+              </View>
+            )}
+
+            {details?.pendingQuestion && (
+              <View style={[styles.card, { backgroundColor: "#fffbeb", borderColor: "#f59e0b" }]}>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: "#b45309", textTransform: "uppercase", marginBottom: 6 }}>
+                  Question from agent ({details.pendingQuestion.from})
+                </Text>
+                <Text style={{ fontSize: 13, color: "#1f2937", marginBottom: 10, lineHeight: 19 }}>
+                  {details.pendingQuestion.question}
+                </Text>
+                <TextInput
+                  style={styles.input}
+                  placeholder="Your answer..."
+                  value={answerText}
+                  onChangeText={setAnswerText}
+                  editable={!actionLoading}
+                  onSubmitEditing={handleAnswer}
+                />
+                <View style={{ marginTop: 8 }}>
+                  <Button title="Send Answer" onPress={handleAnswer} disabled={actionLoading || !answerText.trim()} />
+                </View>
+              </View>
+            )}
+
+            {(isRunning || ticket?.state === "awaiting_input") && (
+              <View style={[styles.card, { backgroundColor: "#eef2ff", borderColor: "#c7d2fe" }]}>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: "#4338ca", textTransform: "uppercase", marginBottom: 6 }}>
+                  Steer the team
+                </Text>
+                <TextInput
+                  style={styles.input}
+                  placeholder="Inject guidance while agents work..."
+                  value={steerText}
+                  onChangeText={setSteerText}
+                  editable={!actionLoading}
+                  onSubmitEditing={handleSteer}
+                />
+                <View style={{ marginTop: 8 }}>
+                  <Button title="Steer" onPress={handleSteer} disabled={actionLoading || !steerText.trim()} />
+                </View>
               </View>
             )}
 
@@ -649,5 +721,15 @@ const styles = StyleSheet.create({
     bottom: 0,
     alignItems: "center",
     gap: 8,
+  },
+  input: {
+    backgroundColor: "#ffffff",
+    borderWidth: 1,
+    borderColor: "#d1d5db",
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 13,
+    color: "#111827",
   },
 });

@@ -4,7 +4,7 @@ export interface ActionMessage {
 }
 
 export type WorkflowStep = "spec" | "plan" | "tasks" | "implement" | "done";
-export type TicketState = "idle" | "queued" | "running" | "awaiting_review" | "awaiting_actions" | "error" | "stopped" | "done";
+export type TicketState = "idle" | "queued" | "running" | "awaiting_review" | "awaiting_actions" | "awaiting_input" | "error" | "stopped" | "done";
 export type TicketStatus = "pending" | "in_progress" | "error" | "done";
 
 export interface Workspace {
@@ -31,6 +31,7 @@ export interface Ticket {
   status: TicketStatus;
   step: WorkflowStep;
   state: TicketState;
+  workflowId?: string | null;
   currentStep?: string; // deprecated — kept for backward compat
   pendingEvent?: string;
   resumeTarget?: string;

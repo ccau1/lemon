@@ -4,6 +4,7 @@ import { api } from '../api.ts'
 import { useEffect, useState, useMemo, useCallback } from 'react'
 import type { WorkflowStep } from '@lemon/shared'
 import TicketView from '../components/TicketView.tsx'
+import TeamControlBar from '../components/TeamControlBar.tsx'
 
 const allSteps: WorkflowStep[] = ['spec', 'plan', 'tasks', 'implement', 'done']
 
@@ -94,12 +95,33 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
 
   type ChatTurn = { user: string; assistant?: string; status: 'fetching' | 'responded' | 'failed'; error?: string }
   const [chatTurns, setChatTurns] = useState<ChatTurn[]>([])
+  const [pendingTurn, setPendingTurn] = useState<{ user: string; status: 'fetching' | 'failed'; error?: string } | null>(null)
 
   const { data: threadData } = useQuery({
     queryKey: ['ticketThread', workspaceId, ticketId, activeTab],
     queryFn: () => api.getTicketThread(workspaceId, ticketId, activeTab),
     enabled: !!workspaceId && !!ticketId && activeTab !== 'workflow',
   })
+
+  const ticketState = data?.ticket?.state as string | undefined
+  const isActive = ticketState === 'running' || ticketState === 'queued' || ticketState === 'awaiting_input'
+  const { data: activityData } = useQuery({
+    queryKey: ['ticketActivity', workspaceId, ticketId],
+    queryFn: () => api.getTicketThread(workspaceId, ticketId, 'all'),
+    enabled: !!workspaceId && !!ticketId,
+    refetchInterval: isActive ? 2000 : false,
+  })
+  const { data: activityEvents } = useQuery({
+    queryKey: ['ticketActivityEvents', workspaceId, ticketId],
+    queryFn: () => api.getTicketActivity(workspaceId, ticketId),
+    enabled: !!workspaceId && !!ticketId,
+    refetchInterval: isActive ? 2000 : false,
+  })
+  const feed = useMemo(() => {
+    const msgs = (activityData?.thread || []).map((m: any) => ({ kind: 'message' as const, ts: m.createdAt || '', msg: m }))
+    const events = (activityEvents?.activity || []).map((e: any) => ({ kind: 'event' as const, ts: e.ts, event: e }))
+    return [...msgs, ...events].sort((a, b) => a.ts.localeCompare(b.ts))
+  }, [activityData, activityEvents])
 
   useEffect(() => {
     const thread = threadData?.thread || []
@@ -318,7 +340,45 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
     },
   })
 
+  const answerQuestion = useMutation({
+    mutationFn: (answer: string) => api.answerTicketQuestion(workspaceId, ticketId, answer),
+    onSuccess: () => {
+      setPendingTurn(null)
+      queryClient.invalidateQueries({ queryKey: ['ticketDetails', workspaceId, ticketId] })
+      queryClient.invalidateQueries({ queryKey: ['ticketActivity', workspaceId, ticketId] })
+      queryClient.invalidateQueries({ queryKey: ['tickets'] })
+    },
+    onError: (err: any) => {
+      setPendingTurn((p) => (p ? { ...p, status: 'failed', error: err?.message || 'Failed to send answer' } : p))
+    },
+  })
+
+  const steer = useMutation({
+    mutationFn: (message: string) => api.steerTicket(workspaceId, ticketId, message),
+    onSuccess: () => {
+      setPendingTurn(null)
+      queryClient.invalidateQueries({ queryKey: ['ticketActivity', workspaceId, ticketId] })
+      queryClient.invalidateQueries({ queryKey: ['ticketDetails', workspaceId, ticketId] })
+    },
+    onError: (err: any) => {
+      setPendingTurn((p) => (p ? { ...p, status: 'failed', error: err?.message || 'Failed to steer' } : p))
+    },
+  })
+
   const handleSendChat = (message: string) => {
+    const state = data?.ticket?.state
+    // One input box, routed by ticket state: answer questions, steer a
+    // running team, or revise the artifact when idle.
+    if (state === 'awaiting_input' && (data as any).pendingQuestion) {
+      setPendingTurn({ user: message, status: 'fetching' })
+      answerQuestion.mutate(message)
+      return
+    }
+    if (state === 'running' || state === 'queued') {
+      setPendingTurn({ user: message, status: 'fetching' })
+      steer.mutate(message)
+      return
+    }
     const nextTurns: ChatTurn[] = [...chatTurns, { user: message, status: 'fetching' }]
     setChatTurns(nextTurns)
     chat.mutate(message)
@@ -339,6 +399,12 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
 
   return (
     <>
+      <TeamControlBar
+        workspaceId={workspaceId}
+        ticketId={ticketId}
+        pendingQuestion={(data as any).pendingQuestion}
+        ticketState={data.ticket?.state}
+      />
       <TicketView
         ticket={data.ticket}
         spec={data.spec}
@@ -350,8 +416,10 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
         columnStep={columnStep}
         errorMessage={(!dismissedServerError && data.ticket?.errorMessage) || actionError}
         isRunning={data?.ticket?.state === 'running' || data?.ticket?.state === 'queued'}
-        isChatPending={chat.isPending}
+        isChatPending={chat.isPending || answerQuestion.isPending || steer.isPending}
         chatTurns={chatTurns}
+        activity={feed}
+        pendingTurn={pendingTurn}
         onSetTab={handleSetTab}
         onDismissError={() => {
           if (data.ticket?.errorMessage) setDismissedServerError(true)

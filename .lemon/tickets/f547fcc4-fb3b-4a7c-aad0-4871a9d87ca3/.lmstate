@@ -1,0 +1,11 @@
+{
+  "errorStep": null,
+  "errorMessage": null,
+  "forceStep": null,
+  "outdatedSteps": [
+    "plan",
+    "tasks",
+    "implement",
+    "done"
+  ]
+}

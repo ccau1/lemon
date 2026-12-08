@@ -7,6 +7,7 @@ import { DropdownSelect, DropdownFilter } from '../components/Dropdown.tsx'
 import PillToggle from '../components/common/PillToggle.tsx'
 import { formatStatus } from '../utils.ts'
 import IntegrationImportButtons from '../components/IntegrationImportButtons.tsx'
+import WorkflowSelect from '../components/WorkflowSelect.tsx'
 import { ErrorIndicator } from '../components/ticket/ErrorIndicator.tsx'
 
 const LS_KEY = 'ticket_form'
@@ -128,6 +129,7 @@ export default function WorkspaceView({ workspaceId, layer = 'page' }: Workspace
   const [ticketProjectId, setTicketProjectId] = useState(initialGeneral.projectId || firstProjectId)
   const [ticketExternalSource, setTicketExternalSource] = useState<string | undefined>(initialGeneral.externalSource)
   const [ticketExternalSourceId, setTicketExternalSourceId] = useState<string | undefined>(initialGeneral.externalSourceId)
+  const [ticketWorkflowId, setTicketWorkflowId] = useState('')
   const [showTicketForm, setShowTicketForm] = useState(initialGeneral.open)
 
   const initialProject = getFormState(workspaceId || '', projectKey)
@@ -135,6 +137,7 @@ export default function WorkspaceView({ workspaceId, layer = 'page' }: Workspace
   const [projectTicketDescription, setProjectTicketDescription] = useState(initialProject.description)
   const [projectExternalSource, setProjectExternalSource] = useState<string | undefined>(initialProject.externalSource)
   const [projectExternalSourceId, setProjectExternalSourceId] = useState<string | undefined>(initialProject.externalSourceId)
+  const [projectTicketWorkflowId, setProjectTicketWorkflowId] = useState('')
   const [showProjectTicketForm, setShowProjectTicketForm] = useState(initialProject.open)
 
   const [showConfigModal, setShowConfigModal] = useState(false)
@@ -231,7 +234,7 @@ export default function WorkspaceView({ workspaceId, layer = 'page' }: Workspace
   }, [rawConfig, showConfigModal])
 
   const createTicket = useMutation({
-    mutationFn: (body: { projectId: string; title: string; description: string; externalSource?: string; externalSourceId?: string }) =>
+    mutationFn: (body: { projectId: string; title: string; description: string; workflowId?: string; externalSource?: string; externalSourceId?: string }) =>
       api.createTicket(workspaceId, body),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['tickets', workspaceId] })
@@ -334,9 +337,10 @@ export default function WorkspaceView({ workspaceId, layer = 'page' }: Workspace
 
   const handleCreateTicket = () => {
     if (ticketProjectId && ticketTitle.trim()) {
-      createTicket.mutate({ projectId: ticketProjectId, title: ticketTitle, description: ticketDescription, externalSource: ticketExternalSource, externalSourceId: ticketExternalSourceId })
+      createTicket.mutate({ projectId: ticketProjectId, title: ticketTitle, description: ticketDescription, workflowId: ticketWorkflowId || undefined, externalSource: ticketExternalSource, externalSourceId: ticketExternalSourceId })
       setTicketTitle('')
       setTicketDescription('')
+      setTicketWorkflowId('')
       setTicketExternalSource(undefined)
       setTicketExternalSourceId(undefined)
       setShowTicketForm(false)
@@ -346,9 +350,10 @@ export default function WorkspaceView({ workspaceId, layer = 'page' }: Workspace
 
   const handleCreateProjectTicket = () => {
     if (singleProject && projectTicketTitle.trim()) {
-      createTicket.mutate({ projectId: singleProject.id, title: projectTicketTitle, description: projectTicketDescription, externalSource: projectExternalSource, externalSourceId: projectExternalSourceId })
+      createTicket.mutate({ projectId: singleProject.id, title: projectTicketTitle, description: projectTicketDescription, workflowId: projectTicketWorkflowId || undefined, externalSource: projectExternalSource, externalSourceId: projectExternalSourceId })
       setProjectTicketTitle('')
       setProjectTicketDescription('')
+      setProjectTicketWorkflowId('')
       setProjectExternalSource(undefined)
       setProjectExternalSourceId(undefined)
       setShowProjectTicketForm(false)
@@ -541,7 +546,7 @@ export default function WorkspaceView({ workspaceId, layer = 'page' }: Workspace
                   value={ticketDescription}
                   onChange={(e) => setTicketDescription(e.target.value)}
                 />
-                <div className="flex justify-start">
+                <div className="flex justify-start items-center gap-2">
                   <IntegrationImportButtons
                     onImport={({ title: t, description: d, externalSource, externalSourceId }) => {
                       setTicketTitle(t)
@@ -550,6 +555,14 @@ export default function WorkspaceView({ workspaceId, layer = 'page' }: Workspace
                       setTicketExternalSourceId(externalSourceId)
                     }}
                   />
+                  {workspaceId && (
+                    <WorkflowSelect
+                      className="border border-gray-300 px-3 py-2 rounded bg-white text-gray-900 text-sm"
+                      workspaceId={workspaceId}
+                      value={ticketWorkflowId}
+                      onChange={setTicketWorkflowId}
+                    />
+                  )}
                 </div>
               </div>
             </div>
@@ -722,7 +735,7 @@ export default function WorkspaceView({ workspaceId, layer = 'page' }: Workspace
                       value={projectTicketDescription}
                       onChange={(e) => setProjectTicketDescription(e.target.value)}
                     />
-                    <div className="flex justify-start">
+                    <div className="flex justify-start items-center gap-2">
                       <IntegrationImportButtons
                         onImport={({ title: t, description: d, externalSource, externalSourceId }) => {
                           setProjectTicketTitle(t)
@@ -731,6 +744,14 @@ export default function WorkspaceView({ workspaceId, layer = 'page' }: Workspace
                           setProjectExternalSourceId(externalSourceId)
                         }}
                       />
+                      {workspaceId && (
+                        <WorkflowSelect
+                          className="border border-gray-300 px-3 py-2 rounded bg-white text-gray-900 text-sm"
+                          workspaceId={workspaceId}
+                          value={projectTicketWorkflowId}
+                          onChange={setProjectTicketWorkflowId}
+                        />
+                      )}
                     </div>
                   </div>
                 </div>

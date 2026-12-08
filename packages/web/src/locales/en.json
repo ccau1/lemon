@@ -5,6 +5,7 @@
   "status.done": "done",
   "status.active": "active",
   "status.awaiting_review": "awaiting review",
+  "status.awaiting_input": "awaiting input",
   "status.queued": "queued",
   "status.running": "running",
   "status.spec": "spec",

@@ -181,6 +181,10 @@ export function MarkdownSection({
                 ? 'Revising...'
                 : isArchived
                 ? 'Archived'
+                : ticketState === 'awaiting_input'
+                ? "Answer the AI's question..."
+                : ticketState === 'running' || ticketState === 'queued'
+                ? 'Steer the team while it works...'
                 : !canComment
                 ? 'Processing...'
                 : !hasContent && lastQuestion

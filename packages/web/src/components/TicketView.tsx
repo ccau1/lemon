@@ -27,6 +27,8 @@ export interface TicketViewProps {
   isRunning?: boolean
   isChatPending?: boolean
   chatTurns: Array<{ user: string; assistant?: string; status: 'fetching' | 'responded' | 'failed'; error?: string }>
+  activity?: Array<any>
+  pendingTurn?: { user: string; status: 'fetching' | 'failed'; error?: string } | null
   onSetTab: (step: WorkflowStep | 'workflow') => void
   onDismissError?: () => void
   expandedTab: WorkflowStep | null
@@ -68,6 +70,8 @@ export default function TicketView({
   isRunning: _isRunning,
   isChatPending,
   chatTurns,
+  activity,
+  pendingTurn,
   onSetTab,
   onDismissError,
   expandedTab,
@@ -481,7 +485,13 @@ export default function TicketView({
             </div>
           </div>
           <div className={`hidden lg:block shrink-0 transition-all duration-300 ease-in-out overflow-hidden ${chatOpen ? 'w-1/3 opacity-100' : 'w-0 opacity-0'}`}>
-            <ChatPanel chatTurns={chatTurns} />
+            <ChatPanel
+              activity={activity || []}
+              pendingTurn={pendingTurn}
+              onSendChat={onSendChat}
+              isChatPending={isChatPending}
+              ticketState={ticket.state}
+            />
           </div>
         </div>
         {!chatOpen && !closing && (

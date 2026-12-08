@@ -1,12 +1,16 @@
 import PQueue from "p-queue";
+import { exec } from "node:child_process";
 import { eq, and, or } from "drizzle-orm";
 import type { DB } from "../db/index.js";
 import { tickets, eventActionLinkages, stepRuns } from "../db/schema.js";
 import type { LlmService } from "./llm.js";
+import type { CoordinatorService } from "./coordinator.js";
 import type { ConfigManager } from "../config/settings.js";
 import type { WorkspaceRegistry } from "../config/workspace-registry.js";
-import type { WorkflowStep, IntegrationEventName } from "@lemon/shared";
+import type { WorkflowStep, IntegrationEventName, WorkflowStepDef, WorkflowConcern, ModelConfig } from "@lemon/shared";
+import { resolveStepType } from "@lemon/shared";
 import { scanWorkspaceContext } from "./context-scanner.js";
+import type { WorkflowRegistry } from "./workflow-registry.js";
 import {
   hasStepArtifact,
   readStep,
@@ -23,24 +27,33 @@ import {
   readTicketState,
   writeTicketState,
   readTicketConf,
+  pushSteeringNote,
+  drainSteeringNotes,
+  appendActivity,
   type TaskItem,
 } from "./file-sync.js";
 import { getThreadMessages, appendThreadMessages, type ThreadMessage } from "./thread.js";
 import type { EventDispatcher } from "./event-dispatcher.js";
 import type { ActionTriggerService } from "./action-trigger.js";
 
-const stepOrder: WorkflowStep[] = ["spec", "plan", "tasks", "implement", "done"];
-
-class StopError extends Error {
-  constructor() {
+class StopError extends Error {  constructor() {
     super("Implementation stopped by user");
     this.name = "StopError";
   }
 }
 
-function nextStep(current: WorkflowStep): WorkflowStep {
-  const idx = stepOrder.indexOf(current);
-  return stepOrder[Math.min(idx + 1, stepOrder.length - 1)];
+function nextStepId(defs: WorkflowStepDef[], current: string): string {
+  const idx = defs.findIndex((s) => s.id === current);
+  if (idx === -1) return defs[defs.length - 1].id;
+  return defs[Math.min(idx + 1, defs.length - 1)].id;
+}
+
+function terminalStepId(defs: WorkflowStepDef[]): string {
+  return defs.find((s) => resolveStepType(s) === "terminal")?.id ?? "done";
+}
+
+function firstStepId(defs: WorkflowStepDef[]): string {
+  return defs[0]?.id ?? "spec";
 }
 
 export type BroadcastFn = (event: string, payload: unknown) => void;
@@ -75,7 +88,7 @@ export function stripPreamble(content: string): string {
   return content.trim();
 }
 
-export const defaultPrompts: Record<WorkflowStep, string> = {
+export const defaultPrompts: Record<string, string> = {
   spec: "You are an expert product manager. Write a clear, concise product spec in markdown. Use the following sections with ATX headings: # Title, ## Overview, ## In Scope, ## Out of Scope, ## Technical Requirements, ## File Structure, ## Acceptance Criteria. Use bullet lists under each section. Wrap file trees in triple backticks. Use the provided workspace context (README, docs, config files) to keep the spec realistic for the existing codebase. Do not include preamble like 'Here is the final spec:'; output only the markdown. If anything is unclear and you need to ask a clarifying question before writing the spec, respond with ONLY the text \"QUESTION: <your question here>\". Otherwise, write the complete spec.",
   plan: "You are a senior software architect. Given a spec, write a high-level implementation plan in markdown. Use the following sections with ATX headings: # Title, ## Overview, ## Key Files / Changes, ## Step-by-step Implementation, ## Testing Strategy, ## Risks and Considerations. Use bullet lists and numbered lists where appropriate. Wrap file trees or code snippets in triple backticks. Do not include preamble like 'Here is the plan:'; output only the markdown. If anything is unclear and you need to ask a clarifying question before writing the plan, respond with ONLY the text \"QUESTION: <your question here>\". Otherwise, write the complete plan.",
   tasks: 'You are a project manager. Given a plan, break it into a list of implementation tasks. Each task has a concise title (one line, under 8 words) and a detailed description (indented lines below). The description must be significantly more detailed than the title — include specific file paths, exact values, expected behavior, and constraints. The description must be self-contained so the task can run independently without reading other tasks. Format:\n- [ ] Short task title\n  Detailed description with specifics...\n- [ ] Another short title\n  Its detailed description...\nDo not include preamble; output only the markdown checklist. If anything is unclear and you need to ask a clarifying question before writing the tasks, respond with ONLY the text "QUESTION: <your question here>".',
@@ -83,27 +96,36 @@ export const defaultPrompts: Record<WorkflowStep, string> = {
   done: "",
 };
 
+const defaultConcernPrompts: Record<string, string> = {
+  security:
+    "Check for authentication/authorization gaps, injection risks, secret handling, data exposure, unsafe dependencies, and missing input validation.",
+  scalability:
+    "Check whether the design handles growth: database bottlenecks, N+1 patterns, unbounded queues or memory, caching strategy, and horizontal scaling limits.",
+  "design-consistency":
+    "Check that the design follows existing codebase conventions, naming, layering, and patterns, and stays consistent with the spec and prior artifacts.",
+  enterprise:
+    "Check for enterprise readiness: observability, auditability, configurability, migration/rollback strategy, compliance concerns, and operational runbooks.",
+};
+
 export function parseQuestion(content: string): string | undefined {
   const match = content.trim().match(/^QUESTION:\s*([\s\S]+)$/i);
   return match ? match[1].trim() : undefined;
 }
 
-export function isValidContent(step: WorkflowStep, content: string): boolean {
+export function isValidContent(step: string, content: string): boolean {
   const trimmed = content.trim();
   if (!trimmed) return false;
   // Detect CLI garbage / tool rejection traces
   if (trimmed.startsWith("Thought for") || trimmed.includes("Rejected by user")) return false;
-  if (step === "spec" || step === "plan" || step === "implement") {
-    // Must contain at least one markdown heading
-    return /^#{1,6}\s/m.test(trimmed);
-  }
   if (step === "tasks") {
     return /^\s*[-*]\s+\[[ xX]\]/m.test(trimmed);
   }
-  return true;
+  if (step === "done") return true;
+  // Artifact steps (spec, plan, implement, custom) must contain at least one markdown heading
+  return /^#{1,6}\s/m.test(trimmed);
 }
 
-export function assertValidContent(step: WorkflowStep, content: string): void {
+export function assertValidContent(step: string, content: string): void {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error("AI returned empty output. Please try again or regenerate this step.");
@@ -115,19 +137,17 @@ export function assertValidContent(step: WorkflowStep, content: string): void {
         "Please regenerate this step — the configuration has been updated to allow tools."
     );
   }
-  if (step === "spec" || step === "plan" || step === "implement") {
-    if (!/^#{1,6}\s/m.test(trimmed)) {
-      throw new Error(
-        `AI returned ${step} without markdown headings. Please try again or regenerate this step.`
-      );
-    }
-    return;
-  }
   if (step === "tasks") {
     if (!/^\s*[-*]\s+\[[ xX]\]/m.test(trimmed)) {
       throw new Error("AI returned tasks that are not a valid markdown task list. Please try again or regenerate this step.");
     }
     return;
+  }
+  if (step === "done") return;
+  if (!/^#{1,6}\s/m.test(trimmed)) {
+    throw new Error(
+      `AI returned ${step} without markdown headings. Please try again or regenerate this step.`
+    );
   }
 }
 
@@ -145,8 +165,35 @@ export class WorkflowEngine {
     private broadcast: BroadcastFn,
     private workspaces: WorkspaceRegistry,
     private dispatcher?: EventDispatcher,
-    private actionTriggerService?: ActionTriggerService
+    private actionTriggerService?: ActionTriggerService,
+    private workflowRegistry?: WorkflowRegistry,
+    private coordinator?: CoordinatorService
   ) {}
+
+  setWorkflowRegistry(registry: WorkflowRegistry) {
+    this.workflowRegistry = registry;
+  }
+
+  setCoordinator(coordinator: CoordinatorService) {
+    this.coordinator = coordinator;
+  }
+
+  private getStepDefs(workspaceId: string, ticket?: { workflowId?: string | null }): WorkflowStepDef[] {
+    if (!this.workflowRegistry) {
+      return [
+        { id: "spec" },
+        { id: "plan" },
+        { id: "tasks" },
+        { id: "implement" },
+        { id: "done" },
+      ];
+    }
+    return this.workflowRegistry.resolveWorkflow(workspaceId, ticket?.workflowId).def.steps;
+  }
+
+  private getStepDef(defs: WorkflowStepDef[], stepId: string): WorkflowStepDef {
+    return defs.find((s) => s.id === stepId) ?? defs[0];
+  }
 
   setActionTriggerService(service: ActionTriggerService) {
     this.actionTriggerService = service;
@@ -155,7 +202,7 @@ export class WorkflowEngine {
   private async recordStepRun(
     workspaceId: string,
     ticketId: string,
-    step: WorkflowStep,
+    step: string,
     modelId: string,
     startedAtMs: number,
     durationMs: number,
@@ -207,7 +254,9 @@ export class WorkflowEngine {
       .set({ state: "queued", status: "in_progress", updatedAt: new Date().toISOString() })
       .where(eq(tickets.id, ticketId));
     this.broadcast("ticket:queued", { workspaceId, ticketId });
-    await this.dispatchStepEvent("ticketQueued", workspaceId, ticketId, "spec");
+    const ticketRow = await db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
+    const firstStep = firstStepId(this.getStepDefs(workspaceId, ticketRow ?? undefined));
+    await this.dispatchStepEvent("ticketQueued", workspaceId, ticketId, firstStep);
     // Immediately start processing; PQueue handles concurrency
     this.runTicket(workspaceId, ticketId).catch(() => {});
   }
@@ -249,7 +298,7 @@ export class WorkflowEngine {
           .set({ state: "running", status: "in_progress", updatedAt: new Date().toISOString() })
           .where(eq(tickets.id, ticketId));
         this.broadcast("ticket:running", { workspaceId, ticketId });
-        await this.dispatchStepEvent("ticketRunning", workspaceId, ticketId, (ticket.step as WorkflowStep) || "spec");
+        await this.dispatchStepEvent("ticketRunning", workspaceId, ticketId, (ticket.step as string) || "spec");
         await this.processStep(workspaceId, ticket as any);
       })
       .finally(() => {
@@ -327,8 +376,8 @@ export class WorkflowEngine {
   private resolveCurrentStep(
     ticket: { id: string; step: string },
     workspacePath?: string
-  ): WorkflowStep {
-    const step = ticket.step as WorkflowStep;
+  ): string {
+    const step = ticket.step;
     if (step === "done" && workspacePath) {
       const tasks = readTasks(workspacePath, ticket.id);
       if (tasks && tasks.some((t) => t.status === "pending" || t.status === "queued" || t.status === "processing")) {
@@ -341,7 +390,7 @@ export class WorkflowEngine {
   private async pauseTicket(
     db: DB,
     ticketId: string,
-    step: WorkflowStep,
+    step: string,
     event: IntegrationEventName,
     resumeTarget: string
   ) {
@@ -354,7 +403,7 @@ export class WorkflowEngine {
   private async setAwaitingReview(
     db: DB,
     ticketId: string,
-    step: WorkflowStep,
+    step: string,
     workspaceId: string
   ) {
     const current = await db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
@@ -377,9 +426,9 @@ export class WorkflowEngine {
   private async advanceTicketStatus(
     db: DB,
     ticketId: string,
-    newStep: WorkflowStep
+    newStep: string,
+    isDone: boolean
   ) {
-    const isDone = newStep === "done";
     await db
       .update(tickets)
       .set({ step: newStep, state: isDone ? "done" : "idle", status: isDone ? "done" : "pending", pendingEvent: null, resumeTarget: null, updatedAt: new Date().toISOString() })
@@ -389,7 +438,7 @@ export class WorkflowEngine {
   private async setTicketError(
     db: DB,
     ticketId: string,
-    step: WorkflowStep,
+    step: string,
     error: any,
     workspaceId: string,
     workspacePath?: string
@@ -420,11 +469,19 @@ export class WorkflowEngine {
     await this.setTicketError(db, ticketId, step, new Error("Run cancelled by user"), workspaceId, this.workspaces.get(workspaceId)?.path);
   }
 
+  private implementStepId(workspaceId: string, ticket?: { workflowId?: string | null }): string {
+    const defs = this.getStepDefs(workspaceId, ticket);
+    return defs.find((s) => resolveStepType(s) === "implement")?.id ?? "implement";
+  }
+
   async stopImplementation(workspaceId: string, ticketId: string): Promise<void> {
     const db = this.getDb(workspaceId);
     const ticket = await db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
     if (!ticket) throw new Error("Ticket not found");
-    if (ticket.step !== "implement" && ticket.step !== "done") {
+    const defs = this.getStepDefs(workspaceId, ticket);
+    const implId = defs.find((s) => resolveStepType(s) === "implement")?.id ?? "implement";
+    const terminalId = terminalStepId(defs);
+    if (ticket.step !== implId && ticket.step !== terminalId) {
       throw new Error("Ticket is not in implement step");
     }
     const controller = this.abortControllers.get(ticketId);
@@ -450,7 +507,7 @@ export class WorkflowEngine {
 
     await db
       .update(tickets)
-      .set({ step: "implement", state: "stopped", status: "pending", pendingEvent: null, resumeTarget: null, updatedAt: new Date().toISOString() })
+      .set({ step: implId, state: "stopped", status: "pending", pendingEvent: null, resumeTarget: null, updatedAt: new Date().toISOString() })
       .where(eq(tickets.id, ticketId));
     if (ws) {
       writeTicketState(ws.path, ticketId, { errorStep: null, errorMessage: null });
@@ -475,10 +532,10 @@ export class WorkflowEngine {
       }
     }
     this.processingTaskIds.delete(ticketId);
-    if (ticket && ticket.step === "done") {
+    if (ticket && ticket.step === terminalStepId(this.getStepDefs(workspaceId, ticket))) {
       await db
         .update(tickets)
-        .set({ step: "implement", state: "idle", status: "pending", updatedAt: new Date().toISOString() })
+        .set({ step: this.implementStepId(workspaceId, ticket), state: "idle", status: "pending", updatedAt: new Date().toISOString() })
         .where(eq(tickets.id, ticketId));
     }
     if (ws) writeTicketState(ws.path, ticketId, { errorStep: null, errorMessage: null });
@@ -500,10 +557,10 @@ export class WorkflowEngine {
     const ticket = await db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
     if (!ticket) throw new Error("Ticket not found");
 
-    if (ticket.state === "error" || ticket.step === "done") {
+    if (ticket.state === "error" || ticket.step === terminalStepId(this.getStepDefs(workspaceId, ticket))) {
       await db
         .update(tickets)
-        .set({ step: "implement", state: "idle", status: "pending", updatedAt: new Date().toISOString() })
+        .set({ step: this.implementStepId(workspaceId, ticket), state: "idle", status: "pending", updatedAt: new Date().toISOString() })
         .where(eq(tickets.id, ticketId));
     }
     writeTicketState(ws.path, ticketId, { errorStep: null, errorMessage: null });
@@ -634,7 +691,7 @@ export class WorkflowEngine {
     if (ticket.state === "error") {
       await db
         .update(tickets)
-        .set({ step: "implement", state: "idle", status: "pending", updatedAt: new Date().toISOString() })
+        .set({ step: this.implementStepId(workspaceId, ticket), state: "idle", status: "pending", updatedAt: new Date().toISOString() })
         .where(eq(tickets.id, ticketId));
       writeTicketState(ws.path, ticketId, { errorStep: null, errorMessage: null });
     }
@@ -671,51 +728,55 @@ export class WorkflowEngine {
     runEarly();
   }
 
-  private markdownStepHandler(step: Exclude<WorkflowStep, "tasks" | "implement" | "done">) {
-    return {
-      hasArtifact: (p: string, id: string) => hasStepArtifact(p, id, step),
-      generate: async (wsId: string, t: any) =>
-        (await this.generateMarkdownArtifact(wsId, t, step, (p, id, c) => writeStep(p, id, step, c))).success,
-    };
-  }
-
-  private stepHandlers: Record<WorkflowStep, {
+  private getStepHandler(stepDef: WorkflowStepDef): {
     hasArtifact: (wsPath: string, ticketId: string) => boolean;
-    generate: (workspaceId: string, ticket: any, step: WorkflowStep) => Promise<boolean>;
-  }> = {
-    spec: this.markdownStepHandler("spec"),
-    plan: this.markdownStepHandler("plan"),
-    tasks: {
-      hasArtifact: (p, id) => hasStepArtifact(p, id, "tasks"),
-      generate: (wsId, t) => this.generateTasksFromMarkdown(wsId, t, "tasks"),
-    },
-    implement: {
-      hasArtifact: () => false,
-      generate: (wsId, t) => this.processTasks(wsId, t),
-    },
-    done: {
-      hasArtifact: () => true,
-      generate: () => Promise.resolve(true),
-    },
-  };
+    generate: (workspaceId: string, ticket: any) => Promise<boolean>;
+  } {
+    const type = resolveStepType(stepDef);
+    switch (type) {
+      case "artifact":
+        return {
+          hasArtifact: (p, id) => hasStepArtifact(p, id, stepDef.id),
+          generate: (wsId, t) => this.generateArtifactStep(wsId, t, stepDef),
+        };
+      case "tasklist":
+        return {
+          hasArtifact: (p, id) => hasStepArtifact(p, id, stepDef.id),
+          generate: (wsId, t) => this.generateTasksFromMarkdown(wsId, t, stepDef),
+        };
+      case "implement":
+        return {
+          hasArtifact: () => false,
+          generate: (wsId, t) => this.processTasks(wsId, t),
+        };
+      case "terminal":
+        return {
+          hasArtifact: () => true,
+          generate: () => Promise.resolve(true),
+        };
+    }
+  }
 
   private async processStep(
     workspaceId: string,
-    ticket: { id: string; projectId: string; title: string; description: string; status: string }
+    ticket: { id: string; projectId: string; title: string; description: string; status: string; workflowId?: string | null }
   ) {
     const db = this.getDb(workspaceId);
     const freshTicket = await db.query.tickets.findFirst({ where: eq(tickets.id, ticket.id) });
     if (!freshTicket) return;
 
     const ws = this.workspaces.get(workspaceId);
+    const defs = this.getStepDefs(workspaceId, freshTicket);
     const currentStep = this.resolveCurrentStep(freshTicket as any, ws?.path);
+    const stepDef = this.getStepDef(defs, currentStep);
+    const terminalId = terminalStepId(defs);
 
-    // done step: events only, no generation
-    if (currentStep === "done") {
-      const pre = await this.dispatchStepEvent("preRunDone", workspaceId, ticket.id, "done");
-      if (pre) return this.pauseTicket(db, ticket.id, "done", "preRunDone", "processStep");
-      const post = await this.dispatchStepEvent("postRunDone", workspaceId, ticket.id, "done", { newStep: "done" });
-      if (post) return this.pauseTicket(db, ticket.id, "done", "postRunDone", "processStep");
+    // terminal step: events only, no generation
+    if (resolveStepType(stepDef) === "terminal") {
+      const pre = await this.dispatchStepEvent(`preRun${this.capitalize(currentStep)}` as IntegrationEventName, workspaceId, ticket.id, currentStep);
+      if (pre) return this.pauseTicket(db, ticket.id, currentStep, `preRun${this.capitalize(currentStep)}` as IntegrationEventName, "processStep");
+      const post = await this.dispatchStepEvent(`postRun${this.capitalize(currentStep)}` as IntegrationEventName, workspaceId, ticket.id, currentStep, { newStep: currentStep });
+      if (post) return this.pauseTicket(db, ticket.id, currentStep, `postRun${this.capitalize(currentStep)}` as IntegrationEventName, "processStep");
       return;
     }
 
@@ -724,14 +785,17 @@ export class WorkflowEngine {
       const forceStep = state.forceStep;
       if (ws) writeTicketState(ws.path, ticket.id, { errorStep: null, errorMessage: null, forceStep: null });
 
+      // Checkpoint steering: drain pending user notes into this step's thread
+      this.drainSteeringIntoThread(workspaceId, ticket.id, currentStep);
+
       const settings = this.config.resolve(workspaceId);
-      let autoApprove = settings.autoApprove[currentStep] ?? false;
+      let autoApprove = stepDef.autoApprove ?? (settings.autoApprove as Record<string, boolean>)[currentStep] ?? false;
       const ticketConf = ws ? readTicketConf(ws.path, ticket.id) : {};
       if (ticketConf.autoApprove && currentStep in ticketConf.autoApprove) {
         autoApprove = ticketConf.autoApprove[currentStep]!;
       }
 
-      const handler = this.stepHandlers[currentStep];
+      const handler = this.getStepHandler(stepDef);
       const outdatedSteps = ws ? readOutdatedSteps(ws.path, ticket.id) : [];
       const isOutdated = outdatedSteps.includes(currentStep);
       const shouldSkip = ws ? (forceStep !== currentStep && handler.hasArtifact(ws.path, ticket.id) && !isOutdated) : false;
@@ -743,7 +807,7 @@ export class WorkflowEngine {
       }
 
       if (!shouldSkip) {
-        generated = await handler.generate(workspaceId, ticket, currentStep);
+        generated = await handler.generate(workspaceId, ticket);
       }
 
       // Guard: if ticket was stopped during generation, do not advance or pause
@@ -762,12 +826,15 @@ export class WorkflowEngine {
       }
 
       if (!generated) {
+        // Question pause (awaiting_input) or action pause already set state — do not override
+        const cur = await db.query.tickets.findFirst({ where: eq(tickets.id, ticket.id) });
+        if (cur?.state === "awaiting_input" || cur?.state === "awaiting_actions") return;
         return this.setAwaitingReview(db, ticket.id, currentStep, workspaceId);
       }
 
-      // implement handler may have already advanced ticket to done
+      // implement handler may have already advanced ticket to terminal step
       const afterGen = await db.query.tickets.findFirst({ where: eq(tickets.id, ticket.id) });
-      if (afterGen?.step === "done") return;
+      if (afterGen?.step === terminalId) return;
 
       if (!autoApprove) {
         await this.setAwaitingReview(db, ticket.id, currentStep, workspaceId);
@@ -780,11 +847,12 @@ export class WorkflowEngine {
         return this.pauseTicket(db, ticket.id, currentStep, preApproveEvent, "processStep");
       }
 
-      const newStep = nextStep(currentStep);
-      if (currentStep === "implement" && !(await this.canAdvanceFromImplement(workspaceId, ticket.id))) {
+      const newStep = nextStepId(defs, currentStep);
+      if (resolveStepType(stepDef) === "implement" && !(await this.canAdvanceFromImplement(workspaceId, ticket.id))) {
         return this.setAwaitingReview(db, ticket.id, currentStep, workspaceId);
       }
-      await this.advanceTicketStatus(db, ticket.id, newStep);
+      const reachedTerminal = newStep === terminalId;
+      await this.advanceTicketStatus(db, ticket.id, newStep, reachedTerminal);
       this.broadcast("ticket:advanced", { workspaceId, ticketId: ticket.id, newStep });
 
       const postApproveEvent = `postApprove${this.capitalize(currentStep)}` as IntegrationEventName;
@@ -794,7 +862,7 @@ export class WorkflowEngine {
 
       await this.dispatchStepEvent("ticketAdvanced", workspaceId, ticket.id, currentStep, { newStep });
 
-      if (newStep !== "done") {
+      if (!reachedTerminal) {
         const updated = await db.query.tickets.findFirst({ where: eq(tickets.id, ticket.id) });
         if (updated) {
           if (updated.state !== "running" && updated.state !== "queued") {
@@ -818,25 +886,455 @@ export class WorkflowEngine {
     }
   }
 
-  private async generateMarkdownArtifact(
+  private async resolveStepModel(    workspaceId: string,
+    projectId: string,
+    stepDef: WorkflowStepDef
+  ) {
+    if (stepDef.model) {
+      const pinned = this.llm.getModelById(stepDef.model);
+      if (pinned) return pinned;
+    }
+    return this.llm.resolveModel(workspaceId, projectId, stepDef.id);
+  }
+
+  private async generateArtifactStep(
     workspaceId: string,
-    ticket: { id: string; projectId: string; title: string; description: string },
-    step: WorkflowStep,
-    writer: (path: string, ticketId: string, content: string) => void
-  ): Promise<{ success: boolean; content: string }> {
+    ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null },
+    stepDef: WorkflowStepDef
+  ): Promise<boolean> {
+    const { success } = await this.generateMarkdownArtifact(workspaceId, ticket, stepDef, (p, id, c) =>
+      writeStep(p, id, stepDef.id, c)
+    );
+    if (!success) return false;
+    await this.runVerifyLoop(workspaceId, ticket, stepDef);
+    return true;
+  }
+
+  private async handleQuestion(
+    workspaceId: string,
+    ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null },
+    stepDef: WorkflowStepDef,
+    question: string,
+    messages: Array<{ role: "system" | "user"; content: string }>,
+    model: ModelConfig,
+    signal: AbortSignal | undefined,
+    allowCoordinator: boolean
+  ): Promise<"answered" | "paused"> {
+    const ws = this.workspaces.get(workspaceId);
+    const step = stepDef.id;
+    if (ws) {
+      await appendThreadMessages(ws.path, ticket.id, [
+        ...messages.map((m) => ({ ...m, modelId: model.id, step })),
+        { role: "assistant", content: `QUESTION: ${question}`, modelId: model.id, step },
+      ]);
+      this.logActivity(workspaceId, ticket.id, step, `Asked: ${question}`);
+    }
+    if (allowCoordinator && this.coordinator && ws) {
+      const context = await this.buildContext(workspaceId, ticket, stepDef);
+      const answer = await this.coordinator.tryAnswerQuestion(
+        model,
+        { ticketTitle: ticket.title, ticketDescription: ticket.description, step, question, context },
+        ws.path,
+        signal
+      );
+      if (answer) {
+        await appendThreadMessages(ws.path, ticket.id, [
+          { role: "user", content: `ANSWER (coordinator): ${answer}`, modelId: model.id, step },
+        ]);
+        this.logActivity(workspaceId, ticket.id, step, `Coordinator answered: ${answer}`, "action", "done");
+        this.broadcast("ticket:question_answered", { workspaceId, ticketId: ticket.id, step, question, answer, by: "coordinator" });
+        return "answered";
+      }
+      this.logActivity(workspaceId, ticket.id, step, "Coordinator could not answer — escalating to human");
+    }
+    if (ws) {
+      writeTicketState(ws.path, ticket.id, {
+        pendingQuestion: { from: step, question, askedAt: new Date().toISOString() },
+      });
+    }
+    const db = this.getDb(workspaceId);
+    await db
+      .update(tickets)
+      .set({ state: "awaiting_input", status: "pending", updatedAt: new Date().toISOString() })
+      .where(eq(tickets.id, ticket.id));
+    this.broadcast("ticket:question", { workspaceId, ticketId: ticket.id, step, question });
+    return "paused";
+  }
+
+  private logActivity(
+    workspaceId: string,
+    ticketId: string,
+    step: string,
+    text: string,
+    kind: "action" | "thought" = "action",
+    status?: string
+  ) {
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) return;
+    try {
+      appendActivity(ws.path, ticketId, { kind, step, text, status });
+      this.broadcast("ticket:activity", { workspaceId, ticketId, step, kind, text, status });
+    } catch {
+      // activity logging must never break the pipeline
+    }
+  }
+
+  private drainSteeringIntoThread(workspaceId: string, ticketId: string, step: string): string[] {
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) return [];
+    const notes = drainSteeringNotes(ws.path, ticketId);
+    if (notes.length > 0) {
+      appendThreadMessages(
+        ws.path,
+        ticketId,
+        notes.map((content) => ({ role: "user" as const, content: `STEERING: ${content}`, step }))
+      ).catch(() => {});
+      this.logActivity(workspaceId, ticketId, step, `Applied ${notes.length} steering note${notes.length > 1 ? "s" : ""}`, "action", "done");
+      this.broadcast("ticket:steering_applied", { workspaceId, ticketId, step, count: notes.length });
+    }
+    return notes;
+  }
+
+  async answerTicketQuestion(workspaceId: string, ticketId: string, answer: string): Promise<void> {
+    const db = this.getDb(workspaceId);
+    const ticket = await db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
+    if (!ticket) throw new Error("Ticket not found");
     const ws = this.workspaces.get(workspaceId);
     if (!ws) throw new Error("Workspace not found");
 
-    const model = await this.llm.resolveModel(workspaceId, ticket.projectId, step);
+    const state = readTicketState(ws.path, ticketId);
+    const pending = state.pendingQuestion;
+    if (!pending) throw new Error("No pending question for this ticket");
+
+    await appendThreadMessages(ws.path, ticketId, [
+      { role: "user", content: `ANSWER: ${answer}`, step: pending.from },
+    ]);
+    writeTicketState(ws.path, ticketId, { pendingQuestion: null, errorStep: null, errorMessage: null });
+    await db
+      .update(tickets)
+      .set({ state: "idle", status: "pending", updatedAt: new Date().toISOString() })
+      .where(eq(tickets.id, ticketId));
+    this.broadcast("ticket:question_answered", { workspaceId, ticketId, step: pending.from, question: pending.question, answer, by: "human" });
+    this.runTicket(workspaceId, ticketId).catch(() => {});
+  }
+
+  async steerTicket(workspaceId: string, ticketId: string, message: string): Promise<{ immediate: boolean }> {
+    const db = this.getDb(workspaceId);
+    const ticket = await db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
+    if (!ticket) throw new Error("Ticket not found");
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) throw new Error("Workspace not found");
+
+    pushSteeringNote(ws.path, ticketId, message);
+    this.logActivity(workspaceId, ticketId, ticket.step, `Steering queued: ${message}`);
+    this.broadcast("ticket:steering", { workspaceId, ticketId, message });
+
+    // Immediate mode: abort the in-flight LLM call so the current unit
+    // restarts with the steering note in context.
+    const defs = this.getStepDefs(workspaceId, ticket);
+    const stepDef = this.getStepDef(defs, ticket.step);
+    const immediate = stepDef.hitl?.steering === "immediate";
+    if (immediate && this.getRunning(workspaceId).has(ticketId)) {
+      const controller = this.abortControllers.get(ticketId);
+      if (controller) {
+        controller.abort();
+        this.abortControllers.delete(ticketId);
+        // Abort surfaces as StopError; the run loop re-queues and the note
+        // is drained at the next checkpoint.
+        this.runTicket(workspaceId, ticketId).catch(() => {});
+      }
+    }
+    return { immediate };
+  }
+
+  private async runTestConcern(
+    workspaceId: string,
+    ticket: { id: string },
+    stepDef: WorkflowStepDef,
+    concern: WorkflowConcern,
+    signal?: AbortSignal
+  ): Promise<{ concernId: string; pass: boolean; issues: Array<{ section?: string; problem: string; fix?: string }> }> {
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) return { concernId: concern.id, pass: true, issues: [] };
+    if (!concern.command) {
+      return { concernId: concern.id, pass: false, issues: [{ problem: `Test concern "${concern.id}" has no command configured` }] };
+    }
+    const threadStep = `${stepDef.id}:verify:${concern.id}`;
+    const callStartedAt = Date.now();
+
+    const result = await new Promise<{ code: number; output: string }>((resolve) => {
+      const child = exec(concern.command!, {
+        cwd: ws.path,
+        timeout: 600_000,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, CI: "1" },
+      }, (error, stdout, stderr) => {
+        const code = error && typeof error.code === "number" ? error.code : 0;
+        resolve({ code, output: (stdout + "\n" + stderr).trim() });
+      });
+      if (signal) {
+        const onAbort = () => {
+          child.kill("SIGTERM");
+          resolve({ code: 130, output: "Aborted by user" });
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+
+    const durationMs = Date.now() - callStartedAt;
+    await this.recordStepRun(workspaceId, ticket.id, threadStep, "shell", callStartedAt, durationMs, result.code === 0 ? "done" : "error");
+    this.logActivity(
+      workspaceId,
+      ticket.id,
+      threadStep,
+      result.code === 0
+        ? `Ran \`${concern.command}\` → passed (${(durationMs / 1000).toFixed(1)}s)`
+        : `Ran \`${concern.command}\` → exited ${result.code}`,
+      "action",
+      result.code === 0 ? "done" : "error"
+    );
+
+    if (result.code === 0) return { concernId: concern.id, pass: true, issues: [] };
+    const tail = result.output.split("\n").slice(-40).join("\n");
+    return {
+      concernId: concern.id,
+      pass: false,
+      issues: [{ problem: `Command \`${concern.command}\` exited with code ${result.code}.\nOutput tail:\n\`\`\`\n${tail}\n\`\`\`` }],
+    };
+  }
+
+  private async runVerifyLoop(
+    workspaceId: string,
+    ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null },
+    stepDef: WorkflowStepDef
+  ): Promise<void> {
+    const verify = stepDef.verify;
+    if (!verify || verify.concerns.length === 0) return;
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) return;
+
+    const model = await this.resolveStepModel(workspaceId, ticket.projectId, stepDef);
+    if (!model) return;
+    const signal = this.abortControllers.get(ticket.id)?.signal;
+    const passed = new Set<string>();
+
+    for (let iteration = 0; iteration < verify.maxIterations; iteration++) {
+      if (signal?.aborted) throw new StopError();
+      const steeringNotes = this.drainSteeringIntoThread(workspaceId, ticket.id, `${stepDef.id}:consolidate`);
+      const content = readStep(ws.path, ticket.id, stepDef.id);
+
+      const pending = verify.concerns.filter((c) => !passed.has(c.id));
+      if (pending.length === 0) return;
+      // Test concerns run commands against the repo and need no artifact;
+      // review concerns do.
+      const needsContent = pending.some((c) => c.kind !== "test");
+      if (!content && needsContent) return;
+
+      this.broadcast("ticket:verify", {
+        workspaceId,
+        ticketId: ticket.id,
+        step: stepDef.id,
+        iteration: iteration + 1,
+        concerns: pending.map((c) => c.id),
+      });
+
+      // Fan-out: reviewers and test runners are read-only and run in parallel
+      const verdicts = await Promise.all(
+        pending.map((concern) =>
+          concern.kind === "test"
+            ? this.runTestConcern(workspaceId, ticket, stepDef, concern, signal)
+            : this.reviewConcern(workspaceId, ticket, stepDef, concern, content ?? "", model, signal)
+        )
+      );
+      for (const v of verdicts) {
+        if (v.pass) passed.add(v.concernId);
+      }
+      const failed = verdicts.filter((v) => !v.pass);
+      if (failed.length === 0) {
+        this.broadcast("ticket:verify_passed", { workspaceId, ticketId: ticket.id, step: stepDef.id });
+        return;
+      }
+
+      if (iteration === verify.maxIterations - 1) {
+        // Convergence guard: proceed with best draft rather than loop forever
+        this.broadcast("ticket:verify_incomplete", {
+          workspaceId,
+          ticketId: ticket.id,
+          step: stepDef.id,
+          failedConcerns: failed.map((f) => f.concernId),
+        });
+        return;
+      }
+
+      // Single writer: one consolidator call applies all issues
+      const revised = await this.consolidateArtifact(workspaceId, ticket, stepDef, content, failed, model, signal, steeringNotes);
+      if (revised && revised.trim() !== (content ?? "").trim()) {
+        writeStep(ws.path, ticket.id, stepDef.id, revised);
+      } else if (!revised) {
+        // Consolidation failed to produce valid content; stop looping
+        this.broadcast("ticket:verify_incomplete", {
+          workspaceId,
+          ticketId: ticket.id,
+          step: stepDef.id,
+          failedConcerns: failed.map((f) => f.concernId),
+        });
+        return;
+      }
+    }
+  }
+
+  private async reviewConcern(
+    workspaceId: string,
+    ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null },
+    stepDef: WorkflowStepDef,
+    concern: { id: string; prompt?: string; model?: string },
+    artifactContent: string,
+    stepModel: ModelConfig,
+    signal?: AbortSignal
+  ): Promise<{ concernId: string; pass: boolean; issues: Array<{ section?: string; problem: string; fix?: string }> }> {
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) return { concernId: concern.id, pass: true, issues: [] };
+
+    const model = (concern.model ? this.llm.getModelById(concern.model) : undefined) ?? stepModel;
+    const threadStep = `${stepDef.id}:verify:${concern.id}`;
+    const concernGuide = concern.prompt?.trim() || defaultConcernPrompts[concern.id] ||
+      `Review the document for ${concern.id} concerns.`;
+    const messages: Array<{ role: "system" | "user"; content: string }> = [
+      {
+        role: "system",
+        content:
+          `You are a ${concern.id} reviewer for the "${stepDef.id}" step of a software ticket. ${concernGuide}\n` +
+          `You do NOT edit the document. Respond with ONLY a JSON object:\n` +
+          `{"pass": true}` +
+          ` or {"pass": false, "issues": [{"section": "<markdown heading>", "problem": "<what is wrong>", "fix": "<concrete suggested fix>"}]}.\n` +
+          `Be strict but constructive: fail only on real, material gaps.`,
+      },
+      {
+        role: "user",
+        content: `Ticket: ${ticket.title}\n\nDocument under review:\n\n${artifactContent}`,
+      },
+    ];
+
+    const callStartedAt = Date.now();
+    let content: string;
+    try {
+      const result = await this.llm.chat(model, messages, ws.path, signal);
+      content = result.content;
+      await this.recordStepRun(workspaceId, ticket.id, threadStep, model.id, callStartedAt, result.durationMs, "done");
+    } catch (e) {
+      await this.recordStepRun(workspaceId, ticket.id, threadStep, model.id, callStartedAt, Date.now() - callStartedAt, "error");
+      throw e;
+    }
+
+    await appendThreadMessages(ws.path, ticket.id, [
+      ...messages.map((m) => ({ ...m, modelId: model.id, step: threadStep })),
+      { role: "assistant", content, modelId: model.id, step: threadStep },
+    ]);
+
+    const jsonMatch = content.trim().match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return { concernId: concern.id, pass: true, issues: [] };
+    try {
+      const parsed = JSON.parse(jsonMatch[0]);
+      if (typeof parsed.pass === "boolean") {
+        const issues = Array.isArray(parsed.issues) ? parsed.issues : [];
+        this.logActivity(
+          workspaceId,
+          ticket.id,
+          threadStep,
+          parsed.pass ? `${concern.id} review: pass` : `${concern.id} review: ${issues.length} issue${issues.length === 1 ? "" : "s"} found`,
+          "action",
+          parsed.pass ? "done" : "error"
+        );
+        return { concernId: concern.id, pass: parsed.pass, issues };
+      }
+    } catch {
+      // unparseable verdict — treat as pass to avoid blocking on reviewer noise
+    }
+    return { concernId: concern.id, pass: true, issues: [] };
+  }
+
+  private async consolidateArtifact(
+    workspaceId: string,
+    ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null },
+    stepDef: WorkflowStepDef,
+    content: string | null,
+    failed: Array<{ concernId: string; issues: Array<{ section?: string; problem: string; fix?: string }> }>,
+    model: ModelConfig,
+    signal?: AbortSignal,
+    steeringNotes?: string[]
+  ): Promise<string | null> {
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) return null;
+
+    const issueList = failed
+      .map((f) => `### ${f.concernId}\n${f.issues.map((i) => `- [${i.section ?? "general"}] ${i.problem}${i.fix ? ` — fix: ${i.fix}` : ""}`).join("\n")}`)
+      .join("\n\n");
+
+    const steeringSection = steeringNotes?.length
+      ? `\n\nThe user steered this work while it was running — incorporate these notes:\n${steeringNotes.map((n) => `- ${n}`).join("\n")}`
+      : "";
+
+    const threadStep = `${stepDef.id}:consolidate`;
+    const messages: Array<{ role: "system" | "user"; content: string }> = [
+      {
+        role: "system",
+        content:
+          `You are the consolidator for the "${stepDef.id}" document. Reviewers found issues listed below. ` +
+          (content
+            ? `Rewrite the FULL document addressing every issue while preserving everything reviewers did not flag. `
+            : `No document exists yet — produce a remediation plan addressing the issues. `) +
+          `Output only the complete revised markdown, no preamble.`,
+      },
+      {
+        role: "user",
+        content: `Ticket: ${ticket.title}\n\nCurrent document:\n\n${content ?? "(none)"}\n\nIssues to fix:\n\n${issueList}${steeringSection}`,
+      },
+    ];
+
+    const callStartedAt = Date.now();
+    let revised: string;
+    this.logActivity(workspaceId, ticket.id, threadStep, `Consolidating feedback from: ${failed.map((f) => f.concernId).join(", ")}`);
+    try {
+      const result = await this.llm.chat(model, messages, ws.path, signal);
+      revised = this.stripPreamble(result.content);
+      await this.recordStepRun(workspaceId, ticket.id, threadStep, model.id, callStartedAt, result.durationMs, "done");
+    } catch (e) {
+      await this.recordStepRun(workspaceId, ticket.id, threadStep, model.id, callStartedAt, Date.now() - callStartedAt, "error");
+      throw e;
+    }
+
+    await appendThreadMessages(ws.path, ticket.id, [
+      ...messages.map((m) => ({ ...m, modelId: model.id, step: threadStep })),
+      { role: "assistant", content: revised, modelId: model.id, step: threadStep },
+    ]);
+
+    if (!isValidContent(stepDef.id, revised)) return null;
+    return revised;
+  }
+
+  private async generateMarkdownArtifact(
+    workspaceId: string,
+    ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null },
+    stepDef: WorkflowStepDef,
+    writer: (path: string, ticketId: string, content: string) => void,
+    questionRound: number = 0
+  ): Promise<{ success: boolean; content: string }> {
+    const step = stepDef.id;
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) throw new Error("Workspace not found");
+
+    const model = await this.resolveStepModel(workspaceId, ticket.projectId, stepDef);
     if (!model) throw new Error(`No model configured for step ${step}`);
 
-    const context = await this.buildContext(workspaceId, ticket.id, step);
-    const messages = this.buildPrompt(workspaceId, step, ticket.title, ticket.description, context);
+    const context = await this.buildContext(workspaceId, ticket, stepDef);
+    const messages = this.buildPrompt(workspaceId, stepDef, ticket.title, ticket.description, context);
     const threadMessages = await getThreadMessages(ws.path, ticket.id, model.id, step);
     const signal = this.abortControllers.get(ticket.id)?.signal;
     const callStartedAt = Date.now();
     let content: string;
     let durationMs: number;
+    this.logActivity(workspaceId, ticket.id, step, `Drafting ${step} with ${model.name}...`);
     try {
       const result = await this.llm.chat(model, [...threadMessages, ...messages], ws.path, signal);
       content = result.content;
@@ -851,10 +1349,12 @@ export class WorkflowEngine {
 
     const question = parseQuestion(content);
     if (question) {
-      await appendThreadMessages(ws.path, ticket.id, [
-        ...messages.map((m) => ({ ...m, modelId: model.id, step })),
-        { role: "assistant", content: `QUESTION: ${question}`, modelId: model.id, step },
-      ]);
+      const allowCoordinator = questionRound < 2 && stepDef.hitl?.onQuestion === "coordinator";
+      const outcome = await this.handleQuestion(workspaceId, ticket, stepDef, question, messages, model, signal, allowCoordinator);
+      if (outcome === "answered") {
+        // Coordinator answered — regenerate with the Q&A in the thread
+        return this.generateMarkdownArtifact(workspaceId, ticket, stepDef, writer, questionRound + 1);
+      }
       return { success: false, content: "" };
     }
 
@@ -865,18 +1365,21 @@ export class WorkflowEngine {
       { role: "assistant", content, modelId: model.id, step },
     ]);
 
-    markDownstreamOutdated(ws.path, ticket.id, step);
+    const sequence = this.getStepDefs(workspaceId, ticket).map((s) => s.id);
+    markDownstreamOutdated(ws.path, ticket.id, step, sequence);
     writer(ws.path, ticket.id, content);
     clearOutdatedStep(ws.path, ticket.id, step);
+    this.logActivity(workspaceId, ticket.id, step, `Wrote ${step} (${(durationMs / 1000).toFixed(1)}s)`, "action", "done");
     return { success: true, content };
   }
 
   private async generateTasksFromMarkdown(
     workspaceId: string,
-    ticket: { id: string; projectId: string; title: string; description: string },
-    step: WorkflowStep
+    ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null },
+    stepDef: WorkflowStepDef
   ): Promise<boolean> {
-    const { success, content } = await this.generateMarkdownArtifact(workspaceId, ticket, step, () => {});
+    const step = stepDef.id;
+    const { success, content } = await this.generateMarkdownArtifact(workspaceId, ticket, stepDef, () => {});
     if (!success) return false;
 
     const taskList = this.parseTasks(content);
@@ -891,59 +1394,71 @@ export class WorkflowEngine {
       ticket.id,
       taskList.map((t) => ({ id: crypto.randomUUID(), title: t.title, description: t.description, done: t.done, status: "pending" as const }))
     );
-    clearOutdatedStep(ws.path, ticket.id, "tasks");
-    markDownstreamOutdated(ws.path, ticket.id, "tasks");
+    const sequence = this.getStepDefs(workspaceId, ticket).map((s) => s.id);
+    clearOutdatedStep(ws.path, ticket.id, step);
+    markDownstreamOutdated(ws.path, ticket.id, step, sequence);
     return true;
   }
 
   private async buildContext(
     workspaceId: string,
-    ticketId: string,
-    step: WorkflowStep
+    ticket: { id: string; workflowId?: string | null },
+    stepDef: WorkflowStepDef
   ): Promise<string> {
     let context = "";
     const ws = this.workspaces.get(workspaceId);
+    const step = stepDef.id;
 
-    if (step === "spec" || step === "plan" || step === "tasks" || step === "implement") {
-      if (ws) {
-        const globs = this.config.resolveContextGlobs(workspaceId, step);
-        const workspaceContext = await scanWorkspaceContext({
-          workspacePath: ws.path,
-          globs,
-        });
-        context += workspaceContext;
-      }
+    if (ws) {
+      const globs = stepDef.contextGlobs ?? this.config.resolveContextGlobs(workspaceId, step);
+      const workspaceContext = await scanWorkspaceContext({
+        workspacePath: ws.path,
+        globs,
+      });
+      context += workspaceContext;
     }
 
-    const spec = ws ? readStep(ws.path, ticketId, "spec") : null;
-    if (spec) context += `\n\nSpec:\n${spec}`;
-
-    if (step === "plan" || step === "tasks" || step === "implement") {
-      const plan = ws ? readStep(ws.path, ticketId, "plan") : null;
-      if (plan) context += `\n\nPlan:\n${plan}`;
-    }
-
-    if (step === "tasks" || step === "implement") {
-      const taskList = ws ? readTasks(ws.path, ticketId) : null;
-      if (taskList?.length) {
-        context += `\n\nTasks:\n${taskList.map((t) => `- ${t.description}`).join("\n")}`;
+    // Include artifacts from the current step and all prior artifact/tasklist
+    // steps in the resolved workflow sequence (mirrors legacy behavior where
+    // spec is always present, plan for plan+, tasks for tasks+).
+    const defs = this.getStepDefs(workspaceId, ticket);
+    const idx = defs.findIndex((s) => s.id === step);
+    const included = defs.slice(0, idx === -1 ? defs.length : idx + 1);
+    for (const def of included) {
+      const type = resolveStepType(def);
+      if (type === "terminal" || type === "implement") continue;
+      const content = ws ? (type === "tasklist" ? this.readTasksAsText(ws.path, ticket.id) : readStep(ws.path, ticket.id, def.id)) : null;
+      if (content) {
+        const label = def.name ?? def.id.charAt(0).toUpperCase() + def.id.slice(1);
+        context += `\n\n${label}:\n${content}`;
       }
     }
     return context;
   }
 
+  private readTasksAsText(workspacePath: string, ticketId: string): string | null {
+    const taskList = readTasks(workspacePath, ticketId);
+    if (!taskList?.length) return null;
+    return taskList.map((t) => `- ${t.description}`).join("\n");
+  }
+
   private buildPrompt(
     workspaceId: string,
-    step: WorkflowStep,
+    stepDef: WorkflowStepDef,
     title: string,
     description: string,
     context: string
   ): Array<{ role: "system" | "user"; content: string }> {
+    const step = stepDef.id;
     const ticketLine = description.trim()
       ? `Ticket: ${title}\nDescription: ${description}`
       : `Ticket: ${title}`;
-    const configured = this.config.resolve(workspaceId).prompts[step];
-    const systemContent = (configured && configured.trim()) || defaultPrompts[step];
+    const configured = (this.config.resolve(workspaceId).prompts as Record<string, string | undefined>)[step];
+    const systemContent =
+      stepDef.prompt?.trim() ||
+      configured?.trim() ||
+      defaultPrompts[step] ||
+      `You are a senior software architect. Write the "${step}" document in markdown with ATX headings. Do not include preamble; output only the markdown. If anything is unclear and you need to ask a clarifying question first, respond with ONLY the text "QUESTION: <your question here>".`;
     return [
       { role: "system", content: systemContent },
       { role: "user", content: `${ticketLine}${context}\n\nWrite the ${step}.` },
@@ -952,11 +1467,13 @@ export class WorkflowEngine {
 
   private async processTasks(
     workspaceId: string,
-    ticket: { id: string; projectId: string; title: string; description: string }
+    ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null }
   ): Promise<boolean> {
     const db = this.getDb(workspaceId);
     const ws = this.workspaces.get(workspaceId);
     if (!ws) throw new Error("Workspace not found");
+    const defs = this.getStepDefs(workspaceId, ticket);
+    const terminalId = terminalStepId(defs);
 
     if (this.stoppedTickets.has(ticket.id)) {
       return true;
@@ -982,32 +1499,41 @@ export class WorkflowEngine {
       const hasPending = taskItems.some((t) => t.status === "queued" || t.status === "processing");
       if (hasPending) return true;
 
-      const preRunDonePaused = await this.dispatchStepEvent("preRunDone", workspaceId, ticket.id, "done");
+      // All tasks complete: run implement-step verification (test concerns,
+      // doc reviewers) before advancing to the terminal step
+      const implDef = defs.find((s) => resolveStepType(s) === "implement");
+      if (implDef?.verify?.concerns?.length && !taskItems.some((t) => t.status === "error")) {
+        await this.runVerifyLoop(workspaceId, ticket, implDef);
+        if (this.stoppedTickets.has(ticket.id)) return true;
+      }
+      clearOutdatedStep(ws.path, ticket.id, terminalId);
+
+      const preRunDonePaused = await this.dispatchStepEvent(`preRun${this.capitalize(terminalId)}` as IntegrationEventName, workspaceId, ticket.id, terminalId);
       if (preRunDonePaused) {
         await db
           .update(tickets)
-          .set({ step: "done", state: "awaiting_actions", status: "pending", pendingEvent: "preRunDone", resumeTarget: "processTasks", updatedAt: new Date().toISOString() })
+          .set({ step: terminalId, state: "awaiting_actions", status: "pending", pendingEvent: `preRun${this.capitalize(terminalId)}`, resumeTarget: "processTasks", updatedAt: new Date().toISOString() })
           .where(eq(tickets.id, ticket.id));
         return true;
       }
       await db
         .update(tickets)
-        .set({ step: "done", state: "idle", status: "done", pendingEvent: null, resumeTarget: null, updatedAt: new Date().toISOString() })
+        .set({ step: terminalId, state: "idle", status: "done", pendingEvent: null, resumeTarget: null, updatedAt: new Date().toISOString() })
         .where(eq(tickets.id, ticket.id));
       this.broadcast("ticket:advanced", {
         workspaceId,
         ticketId: ticket.id,
-        newStep: "done",
+        newStep: terminalId,
       });
-      const postRunDonePaused = await this.dispatchStepEvent("postRunDone", workspaceId, ticket.id, "done", { newStep: "done" });
+      const postRunDonePaused = await this.dispatchStepEvent(`postRun${this.capitalize(terminalId)}` as IntegrationEventName, workspaceId, ticket.id, terminalId, { newStep: terminalId });
       if (postRunDonePaused) {
         await db
           .update(tickets)
-          .set({ step: "done", state: "awaiting_actions", status: "pending", pendingEvent: "postRunDone", resumeTarget: "processStep", updatedAt: new Date().toISOString() })
+          .set({ step: terminalId, state: "awaiting_actions", status: "pending", pendingEvent: `postRun${this.capitalize(terminalId)}`, resumeTarget: "processStep", updatedAt: new Date().toISOString() })
           .where(eq(tickets.id, ticket.id));
         return true;
       }
-      await this.dispatchStepEvent("ticketAdvanced", workspaceId, ticket.id, "done", { newStep: "done" });
+      await this.dispatchStepEvent("ticketAdvanced", workspaceId, ticket.id, terminalId, { newStep: terminalId });
       return true;
     }
 
@@ -1015,6 +1541,9 @@ export class WorkflowEngine {
     inFlight.add(nextTask.id);
     taskItems[nextTaskIndex] = { ...nextTask, status: "processing" };
     writeTasks(ws.path, ticket.id, taskItems);
+
+    // Checkpoint steering between tasks
+    this.drainSteeringIntoThread(workspaceId, ticket.id, this.implementStepId(workspaceId, ticket));
 
     this.broadcast("task:updated", {
       workspaceId,
@@ -1033,7 +1562,7 @@ export class WorkflowEngine {
 
   private async processSingleTask(
     workspaceId: string,
-    ticket: { id: string; projectId: string; title: string; description: string },
+    ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null },
     taskId: string,
     resumeQueue: boolean = true
   ): Promise<void> {
@@ -1065,13 +1594,16 @@ export class WorkflowEngine {
       }
 
       const task = taskItems[idx];
+      this.logActivity(workspaceId, ticket.id, "implement", `Started task: ${task.title}`);
 
       await this.dispatchStepEvent("taskPreRun", workspaceId, ticket.id, "implement", { taskId });
 
-      const model = await this.llm.resolveModel(workspaceId, ticket.projectId, "implement");
+      const defs = this.getStepDefs(workspaceId, ticket);
+      const implDef = defs.find((s) => resolveStepType(s) === "implement") ?? { id: "implement" };
+      const model = await this.resolveStepModel(workspaceId, ticket.projectId, implDef);
       if (!model) throw new Error("No model configured for implement step");
 
-      const context = await this.buildContext(workspaceId, ticket.id, "implement");
+      const context = await this.buildContext(workspaceId, ticket, implDef);
       const messages = this.buildTaskPrompt(ticket.title, ticket.description, task.description, context);
       // Tasks are independent: do not accumulate full implement thread history
       // into every task prompt to avoid unbounded growth and timeouts.
@@ -1084,6 +1616,7 @@ export class WorkflowEngine {
         const stream = await this.llm.chatStream(model, allMessages, ws.path, signal);
         let buffer = "";
         let lastBroadcast = Date.now();
+        let lastThought = Date.now();
         for await (const chunk of stream) {
           if (signal?.aborted) break;
           buffer += chunk;
@@ -1098,6 +1631,10 @@ export class WorkflowEngine {
               thoughts: buffer,
             });
             lastBroadcast = now;
+          }
+          if (now - lastThought > 3000) {
+            this.logActivity(workspaceId, ticket.id, "implement", buffer.slice(-400), "thought");
+            lastThought = now;
           }
         }
         if (signal?.aborted) {
@@ -1139,6 +1676,7 @@ export class WorkflowEngine {
         status: "done",
         result: content,
       });
+      this.logActivity(workspaceId, ticket.id, "implement", `Finished task: ${task.title} (${(durationMs / 1000).toFixed(1)}s)`, "action", "done");
 
       await this.dispatchStepEvent("taskPostRun", workspaceId, ticket.id, "implement", { taskId, result: content });
 
@@ -1188,6 +1726,7 @@ export class WorkflowEngine {
         status: "error",
         error: e.message || String(e),
       });
+      this.logActivity(workspaceId, ticket.id, "implement", `Task failed: ${e.message || String(e)}`, "action", "error");
       this.broadcast("ticket:error", {
         workspaceId,
         ticketId: ticket.id,
@@ -1238,7 +1777,10 @@ export class WorkflowEngine {
     if (!ticket) throw new Error("Ticket not found");
 
     const ws = this.workspaces.get(workspaceId);
-    const completedStep = ticket.step as WorkflowStep;
+    const defs = this.getStepDefs(workspaceId, ticket);
+    const completedStep = ticket.step as string;
+    const completedDef = this.getStepDef(defs, completedStep);
+    const terminalId = terminalStepId(defs);
 
     const preApproveEvent = `preApprove${this.capitalize(completedStep)}` as IntegrationEventName;
     const preApprovePaused = await this.dispatchStepEvent(preApproveEvent, workspaceId, ticketId, completedStep);
@@ -1250,14 +1792,15 @@ export class WorkflowEngine {
       return db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
     }
 
-    const newStep = nextStep(completedStep);
-    if (completedStep === "implement" && !(await this.canAdvanceFromImplement(workspaceId, ticketId))) {
+    const newStep = nextStepId(defs, completedStep);
+    const reachedTerminal = newStep === terminalId;
+    if (resolveStepType(completedDef) === "implement" && !(await this.canAdvanceFromImplement(workspaceId, ticketId))) {
       throw new Error("Cannot advance: tasks have errors");
     }
     if (ws) writeTicketState(ws.path, ticketId, { errorStep: null, errorMessage: null });
     await db
       .update(tickets)
-      .set({ step: newStep, state: "idle", status: newStep === "done" ? "done" : "pending", pendingEvent: null, resumeTarget: null, updatedAt: new Date().toISOString() })
+      .set({ step: newStep, state: "idle", status: reachedTerminal ? "done" : "pending", pendingEvent: null, resumeTarget: null, updatedAt: new Date().toISOString() })
       .where(eq(tickets.id, ticketId));
 
     this.broadcast(trigger === "approve" ? "ticket:approved" : "ticket:advanced", { workspaceId, ticketId, newStep });
@@ -1273,7 +1816,7 @@ export class WorkflowEngine {
     }
 
     await this.dispatchStepEvent(trigger === "approve" ? "ticketApproved" : "ticketAdvanced", workspaceId, ticketId, completedStep, { newStep });
-    if (newStep !== "done") {
+    if (!reachedTerminal) {
       this.runTicket(workspaceId, ticketId).catch(() => {});
     }
     return db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
@@ -1314,7 +1857,7 @@ export class WorkflowEngine {
     event: IntegrationEventName,
     workspaceId: string,
     ticketId: string,
-    step: WorkflowStep,
+    step: string,
     extra?: Record<string, unknown>
   ): Promise<boolean> {
     const db = this.getDb(workspaceId);

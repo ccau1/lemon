@@ -5,6 +5,7 @@
   "status.done": "完成",
   "status.active": "啟用中",
   "status.awaiting_review": "等待審核",
+  "status.awaiting_input": "等待回覆",
   "status.queued": "佇列中",
   "status.running": "執行中",
   "status.spec": "規格",

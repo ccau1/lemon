@@ -8,6 +8,7 @@ export const tickets = sqliteTable("tickets", {
   status: text("status").notNull().default("pending"),
   step: text("step").notNull().default("spec"),
   state: text("state").notNull().default("idle"),
+  workflowId: text("workflow_id"),
   currentStep: text("current_step"),
   pendingEvent: text("pending_event"),
   resumeTarget: text("resume_target"),

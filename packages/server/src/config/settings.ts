@@ -65,7 +65,7 @@ export class ConfigManager {
     return this.mergeSettingsPartials(dataConfig, dataActions, repoConfig, repoActions);
   }
 
-  resolveContextGlobs(workspaceId: string, step: WorkflowStep): string[] {
+  resolveContextGlobs(workspaceId: string, step: string): string[] {
     const settings = this.resolve(workspaceId);
     const globs = settings.contextGlobs;
     if (Array.isArray(globs)) {

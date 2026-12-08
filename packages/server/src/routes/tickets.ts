@@ -119,6 +119,7 @@ export async function ticketRoutes(
       projectId: z.string(),
       title: z.string().min(1),
       description: z.string(),
+      workflowId: z.string().optional(),
       externalSource: z.string().optional(),
       externalSourceId: z.string().optional(),
     }).parse(request.body);
@@ -135,6 +136,7 @@ export async function ticketRoutes(
       status: "pending",
       step: "spec",
       state: "idle",
+      workflowId: body.workflowId ?? null,
       externalSource: body.externalSource,
       externalSourceId: body.externalSourceId,
       createdAt: now,
@@ -142,7 +144,7 @@ export async function ticketRoutes(
     });
     await dispatcher?.dispatch("ticketCreated", { workspaceId, ticketId: id, step: "spec" });
     engine.runTicket(workspaceId, id).catch(() => {});
-    return { id, projectId: body.projectId, title: body.title, description: body.description, status: "pending", step: "spec", state: "idle", externalSource: body.externalSource, externalSourceId: body.externalSourceId, createdAt: now, updatedAt: now };
+    return { id, projectId: body.projectId, title: body.title, description: body.description, status: "pending", step: "spec", state: "idle", workflowId: body.workflowId ?? null, externalSource: body.externalSource, externalSourceId: body.externalSourceId, createdAt: now, updatedAt: now };
   });
 
   fastify.get("/tickets/:id", async (request, reply) => {
@@ -195,6 +197,7 @@ export async function ticketRoutes(
     const outdatedSteps = ws ? readOutdatedSteps(ws.path, id) : [];
 
     const projectNames = readProjectNames(dataDir, workspaceId);
+    const ticketState = ws ? readTicketState(ws.path, id) : {};
     const enriched = await enrichTicket(db, ticket, workspaceId, ws?.name || workspaceId, ws?.path, manager, projectNames.get(ticket.projectId));
     return {
       ticket: enriched,
@@ -202,6 +205,7 @@ export async function ticketRoutes(
       plan: plan ? { content: plan, outdated: outdatedSteps.includes("plan") } : null,
       tasks: taskList ? taskList.map((t) => ({ ...t, outdated: outdatedSteps.includes("tasks") })) : [],
       implementation: implementation ? { content: implementation, outdated: outdatedSteps.includes("implement") } : null,
+      pendingQuestion: ticketState.pendingQuestion ?? null,
       _debugOutdatedSteps: outdatedSteps,
     };
   });

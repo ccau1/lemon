@@ -62,11 +62,13 @@ export const api = {
     if (includeArchived) q.set("includeArchived", "true");
     return fetchJson(`/api/tickets/all?${q.toString()}`);
   },
-  createTicket: (workspaceId: string, body: { projectId: string; title: string; description: string; externalSource?: string; externalSourceId?: string }) =>
+  createTicket: (workspaceId: string, body: { projectId: string; title: string; description: string; workflowId?: string; externalSource?: string; externalSourceId?: string }) =>
     fetchJson(`/api/tickets?workspaceId=${encodeURIComponent(workspaceId)}`, {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getWorkflows: (workspaceId: string) =>
+    fetchJson(`/api/workflows?workspaceId=${encodeURIComponent(workspaceId)}`),
   updateTicket: (workspaceId: string, ticketId: string, body: { title?: string; description?: string; autoApprove?: Partial<Record<string, boolean>>; triggers?: Record<string, string[]> }) =>
     fetchJson(`/api/tickets/${ticketId}?workspaceId=${encodeURIComponent(workspaceId)}`, {
       method: "PATCH",
@@ -78,6 +80,18 @@ export const api = {
     fetchJson(`/api/tickets/${ticketId}/details?workspaceId=${encodeURIComponent(workspaceId)}`),
   getTicketLmState: (workspaceId: string, ticketId: string) =>
     fetchJson(`/api/tickets/${ticketId}/lmstate?workspaceId=${encodeURIComponent(workspaceId)}`),
+  answerTicketQuestion: (workspaceId: string, ticketId: string, answer: string) =>
+    fetchJson(`/api/tickets/${ticketId}/answer?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      method: "POST",
+      body: JSON.stringify({ answer }),
+    }),
+  steerTicket: (workspaceId: string, ticketId: string, message: string) =>
+    fetchJson(`/api/tickets/${ticketId}/steer?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      method: "POST",
+      body: JSON.stringify({ message }),
+    }),
+  getTicketActivity: (workspaceId: string, ticketId: string) =>
+    fetchJson(`/api/tickets/${ticketId}/activity?workspaceId=${encodeURIComponent(workspaceId)}`),
   advanceTicket: (workspaceId: string, ticketId: string) =>
     fetchJson(`/api/tickets/${ticketId}/advance?workspaceId=${encodeURIComponent(workspaceId)}`, {
       method: "POST",

@@ -18,31 +18,43 @@ export type ThreadMessage = {
   role: "system" | "user" | "assistant";
   content: string;
   modelId?: string;
-  step?: WorkflowStep;
+  step?: string;
   createdAt?: string;
+};
+
+export type PendingQuestion = {
+  from: string; // thread step key of the asking agent, e.g. "plan" or "plan:verify:security"
+  question: string;
+  askedAt: string;
 };
 
 export type TicketState = {
   errorStep?: string | null;
   errorMessage?: string | null;
-  forceStep?: WorkflowStep | null;
-  outdatedSteps?: WorkflowStep[];
+  forceStep?: string | null;
+  outdatedSteps?: string[];
+  pendingQuestion?: PendingQuestion | null;
+  steering?: string[];
 };
 
 export type TicketConf = {
-  autoApprove?: Partial<Record<WorkflowStep, boolean>>;
+  autoApprove?: Partial<Record<string, boolean>>;
   triggers?: Record<string, string[]>;
 };
 
-const steps: WorkflowStep[] = ["spec", "plan", "tasks", "implement", "done"];
+const steps: string[] = ["spec", "plan", "tasks", "implement", "done"];
 
-export const stepArtifacts: Record<WorkflowStep, string[]> = {
+export const stepArtifacts: Record<string, string[]> = {
   spec: ["spec.md"],
   plan: ["plan.md"],
   tasks: ["tasks.json", "tasks.md"],
   implement: ["implement.md"],
   done: [],
 };
+
+export function artifactFilesForStep(step: string): string[] {
+  return stepArtifacts[step] ?? [`${step}.md`];
+}
 
 export function ticketDir(workspacePath: string, ticketId: string): string {
   return path.join(workspacePath, ".lemon", "tickets", ticketId);
@@ -82,18 +94,18 @@ export function ensureTicketDir(workspacePath: string, ticketId: string): string
   return dir;
 }
 
-export function hasStepArtifact(workspacePath: string, ticketId: string, step: WorkflowStep): boolean {
-  return stepArtifacts[step].some((file) => fs.existsSync(path.join(ticketDir(workspacePath, ticketId), file)));
+export function hasStepArtifact(workspacePath: string, ticketId: string, step: string): boolean {
+  return artifactFilesForStep(step).some((file) => fs.existsSync(path.join(ticketDir(workspacePath, ticketId), file)));
 }
 
-export function readStep(workspacePath: string, ticketId: string, step: WorkflowStep): string | null {
+export function readStep(workspacePath: string, ticketId: string, step: string): string | null {
   const fileName = step === "tasks" ? "tasks.json" : `${step}.md`;
   const filePath = path.join(ticketDir(workspacePath, ticketId), fileName);
   if (!fs.existsSync(filePath)) return null;
   return fs.readFileSync(filePath, "utf-8");
 }
 
-export function writeStep(workspacePath: string, ticketId: string, step: WorkflowStep, content: string): void {
+export function writeStep(workspacePath: string, ticketId: string, step: string, content: string): void {
   const dir = ensureTicketDir(workspacePath, ticketId);
   const fileName = step === "tasks" ? "tasks.json" : `${step}.md`;
   fs.writeFileSync(path.join(dir, fileName), content, "utf-8");
@@ -206,10 +218,10 @@ export function unarchiveTicket(workspacePath: string, ticketId: string): void {
   }
 }
 
-export function listTicketArtifactSteps(workspacePath: string, ticketId: string): WorkflowStep[] {
+export function listTicketArtifactSteps(workspacePath: string, ticketId: string): string[] {
   const dir = ticketDir(workspacePath, ticketId);
   if (!fs.existsSync(dir)) return [];
-  return steps.filter((s) => stepArtifacts[s].some((file) => fs.existsSync(path.join(dir, file))));
+  return steps.filter((s) => artifactFilesForStep(s).some((file) => fs.existsSync(path.join(dir, file))));
 }
 
 export function deriveCurrentStep(workspacePath: string, ticketId: string): WorkflowStep {
@@ -224,12 +236,14 @@ export function deriveCurrentStep(workspacePath: string, ticketId: string): Work
 export function clearDownstreamArtifacts(
   workspacePath: string,
   ticketId: string,
-  step: WorkflowStep
+  step: string,
+  sequence?: string[]
 ): void {
   const dir = ticketDir(workspacePath, ticketId);
   if (!fs.existsSync(dir)) return;
-  const stepIdx = steps.indexOf(step);
-  const toDelete = steps.slice(stepIdx + 1).flatMap((s) => stepArtifacts[s]);
+  const seq = sequence ?? steps;
+  const stepIdx = seq.indexOf(step);
+  const toDelete = seq.slice(stepIdx + 1).flatMap((s) => artifactFilesForStep(s));
   for (const file of toDelete) {
     const p = path.join(dir, file);
     if (fs.existsSync(p)) fs.unlinkSync(p);
@@ -239,32 +253,30 @@ export function clearDownstreamArtifacts(
 export function markDownstreamOutdated(
   workspacePath: string,
   ticketId: string,
-  fromStep: WorkflowStep
+  fromStep: string,
+  sequence?: string[]
 ): void {
   const state = readTicketState(workspacePath, ticketId);
-  const stepIdx = steps.indexOf(fromStep);
-  const downstream = steps.slice(stepIdx + 1);
+  const seq = sequence ?? steps;
+  const stepIdx = seq.indexOf(fromStep);
+  const downstream = seq.slice(stepIdx + 1);
   const current = new Set(state.outdatedSteps ?? []);
   for (const s of downstream) current.add(s);
-  console.log(`[markDownstreamOutdated] ticket=${ticketId} from=${fromStep} before=${JSON.stringify(state.outdatedSteps)} after=${JSON.stringify(Array.from(current))}`);
   writeTicketState(workspacePath, ticketId, { ...state, outdatedSteps: Array.from(current) });
 }
 
 export function clearOutdatedStep(
   workspacePath: string,
   ticketId: string,
-  step: WorkflowStep
+  step: string
 ): void {
   const state = readTicketState(workspacePath, ticketId);
   const updated = (state.outdatedSteps ?? []).filter((s) => s !== step);
-  console.log(`[clearOutdatedStep] ticket=${ticketId} step=${step} before=${JSON.stringify(state.outdatedSteps)} after=${JSON.stringify(updated)}`);
   writeTicketState(workspacePath, ticketId, { ...state, outdatedSteps: updated });
 }
 
-export function readOutdatedSteps(workspacePath: string, ticketId: string): WorkflowStep[] {
-  const result = readTicketState(workspacePath, ticketId).outdatedSteps ?? [];
-  console.log(`[readOutdatedSteps] ticket=${ticketId} result=${JSON.stringify(result)}`);
-  return result;
+export function readOutdatedSteps(workspacePath: string, ticketId: string): string[] {
+  return readTicketState(workspacePath, ticketId).outdatedSteps ?? [];
 }
 
 export function readTicketState(workspacePath: string, ticketId: string): TicketState {
@@ -285,8 +297,7 @@ export function writeTicketState(workspacePath: string, ticketId: string, state:
   fs.writeFileSync(path.join(dir, ".lmstate"), JSON.stringify(merged, null, 2), "utf-8");
 }
 
-export function readTicketConf(workspacePath: string, ticketId: string): TicketConf {
-  const filePath = path.join(ticketDir(workspacePath, ticketId), ".conf");
+export function readTicketConf(workspacePath: string, ticketId: string): TicketConf {  const filePath = path.join(ticketDir(workspacePath, ticketId), ".conf");
   if (!fs.existsSync(filePath)) return {};
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf-8")) as TicketConf;
@@ -298,6 +309,49 @@ export function readTicketConf(workspacePath: string, ticketId: string): TicketC
 export function writeTicketConf(workspacePath: string, ticketId: string, conf: TicketConf): void {
   const dir = ensureTicketDir(workspacePath, ticketId);
   fs.writeFileSync(path.join(dir, ".conf"), JSON.stringify(conf, null, 2), "utf-8");
+}
+
+export function pushSteeringNote(workspacePath: string, ticketId: string, note: string): void {
+  const state = readTicketState(workspacePath, ticketId);
+  writeTicketState(workspacePath, ticketId, { ...state, steering: [...(state.steering ?? []), note] });
+}
+
+export function drainSteeringNotes(workspacePath: string, ticketId: string): string[] {
+  const state = readTicketState(workspacePath, ticketId);
+  const notes = state.steering ?? [];
+  if (notes.length > 0) {
+    writeTicketState(workspacePath, ticketId, { ...state, steering: [] });
+  }
+  return notes;
+}
+
+export type ActivityEvent = {
+  ts: string;
+  kind: "action" | "thought";
+  step: string;
+  text: string;
+  status?: string;
+};
+
+export function appendActivity(workspacePath: string, ticketId: string, event: Omit<ActivityEvent, "ts">): void {
+  const dir = ensureTicketDir(workspacePath, ticketId);
+  const filePath = path.join(dir, "activity.jsonl");
+  fs.appendFileSync(filePath, JSON.stringify({ ...event, ts: new Date().toISOString() }) + "\n", "utf-8");
+}
+
+export function readActivity(workspacePath: string, ticketId: string): ActivityEvent[] {
+  const filePath = path.join(ticketDir(workspacePath, ticketId), "activity.jsonl");
+  if (!fs.existsSync(filePath)) return [];
+  const events: ActivityEvent[] = [];
+  for (const line of fs.readFileSync(filePath, "utf-8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      events.push(JSON.parse(line) as ActivityEvent);
+    } catch {
+      // skip corrupted lines
+    }
+  }
+  return events;
 }
 
 // Legacy resync helper — now a no-op because files are the source of truth.

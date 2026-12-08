@@ -9,6 +9,7 @@ import { DropdownFilter, DropdownSelect } from '../components/Dropdown.tsx'
 import Checkbox from '../components/common/Checkbox.tsx'
 import { formatStatus } from '../utils.ts'
 import IntegrationImportButtons from '../components/IntegrationImportButtons.tsx'
+import WorkflowSelect from '../components/WorkflowSelect.tsx'
 import { ErrorIndicator } from '../components/ticket/ErrorIndicator.tsx'
 
 const stepOrder = ['spec', 'plan', 'tasks', 'implement', 'done'] as const
@@ -19,6 +20,7 @@ type View = (typeof views)[number]
 
 function statusBadgeClasses(status: string, state?: string) {
   if (state === 'awaiting_review') return 'bg-yellow-100 text-yellow-800'
+  if (state === 'awaiting_input') return 'bg-amber-100 text-amber-800'
   switch (status) {
     case 'pending':
       return 'bg-gray-100 text-gray-600'
@@ -86,6 +88,7 @@ export default function TicketsBoardPage() {
   const [modalProjectId, setModalProjectId] = useState('')
   const [modalTitle, setModalTitle] = useState('')
   const [modalDescription, setModalDescription] = useState('')
+  const [modalWorkflowId, setModalWorkflowId] = useState('')
   const [modalExternalSource, setModalExternalSource] = useState<string | undefined>(undefined)
   const [modalExternalSourceId, setModalExternalSourceId] = useState<string | undefined>(undefined)
 
@@ -141,7 +144,7 @@ export default function TicketsBoardPage() {
   const createTicket = useMutation({
     mutationFn: async () => {
       if (!modalWorkspaceId || !modalProjectId || !modalTitle.trim()) throw new Error('Incomplete')
-      return api.createTicket(modalWorkspaceId, { projectId: modalProjectId, title: modalTitle.trim(), description: modalDescription.trim(), externalSource: modalExternalSource, externalSourceId: modalExternalSourceId })
+      return api.createTicket(modalWorkspaceId, { projectId: modalProjectId, title: modalTitle.trim(), description: modalDescription.trim(), workflowId: modalWorkflowId || undefined, externalSource: modalExternalSource, externalSourceId: modalExternalSourceId })
     },
     onSuccess: () => {
       if (selectedWorkspaceId === 'all') {
@@ -578,6 +581,17 @@ export default function TicketsBoardPage() {
                     onChange={(value) => setModalProjectId(value)}
                   />
                 </div>
+                {modalWorkspaceId && (
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">Workflow</label>
+                    <WorkflowSelect
+                      className="w-full border border-gray-300 px-3 py-2 rounded bg-white text-gray-900"
+                      workspaceId={modalWorkspaceId}
+                      value={modalWorkflowId}
+                      onChange={setModalWorkflowId}
+                    />
+                  </div>
+                )}
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">Title</label>
                   <input

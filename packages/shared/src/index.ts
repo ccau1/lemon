@@ -1,5 +1,6 @@
 export * from "./types.js";
 export * from "./schemas.js";
+export * from "./workflows.js";
 export * from "./constants.js";
 export * from "./providers/index.js";
 export * from "./integration-types.js";

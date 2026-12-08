@@ -26,6 +26,7 @@ export const ticketStateSchema = z.enum([
   "running",
   "awaiting_review",
   "awaiting_actions",
+  "awaiting_input",
   "error",
   "stopped",
   "done",
@@ -55,6 +56,7 @@ export const ticketSchema = z.object({
   status: ticketStatusSchema,
   step: workflowStepSchema,
   state: ticketStateSchema,
+  workflowId: z.string().nullable().optional(),
   currentStep: z.string().optional(),
   pendingEvent: z.string().optional(),
   resumeTarget: z.string().optional(),
@@ -80,6 +82,7 @@ export const createTicketSchema = z.object({
   projectId: z.string(),
   title: z.string().min(1),
   description: z.string(),
+  workflowId: z.string().optional(),
   externalSource: z.string().optional(),
   externalSourceId: z.string().optional(),
 });

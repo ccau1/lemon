@@ -1,4 +1,3 @@
-import type { WorkflowStep } from "@lemon/shared";
 import { readThread, appendThreadMessages as appendToFile, type ThreadMessage as FileThreadMessage } from "./file-sync.js";
 
 export type ThreadMessage = FileThreadMessage;
@@ -7,7 +6,7 @@ export async function getThreadMessages(
   workspacePath: string,
   ticketId: string,
   modelId?: string,
-  step?: WorkflowStep
+  step?: string
 ): Promise<ThreadMessage[]> {
   let messages = readThread(workspacePath, ticketId);
   if (modelId) {

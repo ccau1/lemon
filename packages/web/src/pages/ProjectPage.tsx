@@ -4,6 +4,7 @@ import { api } from '../api.ts'
 import { useEffect, useState } from 'react'
 import { formatStatus } from '../utils.ts'
 import IntegrationImportButtons from '../components/IntegrationImportButtons.tsx'
+import WorkflowSelect from '../components/WorkflowSelect.tsx'
 
 const LS_KEY = 'project_page_ticket_form'
 
@@ -50,6 +51,7 @@ export default function ProjectPage() {
   const [description, setDescription] = useState('')
   const [externalSource, setExternalSource] = useState<string | undefined>(undefined)
   const [externalSourceId, setExternalSourceId] = useState<string | undefined>(undefined)
+  const [workflowId, setWorkflowId] = useState('')
   useEffect(() => {
     if (workspaceId && projectId) {
       const saved = readLs(workspaceId, projectId)
@@ -67,13 +69,14 @@ export default function ProjectPage() {
   }, [workspaceId, projectId, title, description, externalSource, externalSourceId])
 
   const createTicket = useMutation({
-    mutationFn: (body: { projectId: string; title: string; description: string; externalSource?: string; externalSourceId?: string }) => api.createTicket(workspaceId!, body),
+    mutationFn: (body: { projectId: string; title: string; description: string; workflowId?: string; externalSource?: string; externalSourceId?: string }) => api.createTicket(workspaceId!, body),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['tickets', workspaceId, projectId] })
       setTitle('')
       setDescription('')
       setExternalSource(undefined)
       setExternalSourceId(undefined)
+      setWorkflowId('')
       if (workspaceId && projectId) clearLs(workspaceId, projectId)
     },
   })
@@ -105,17 +108,20 @@ export default function ProjectPage() {
           onChange={(e) => setDescription(e.target.value)}
         />
         <div className="flex items-center justify-between">
-          <IntegrationImportButtons
-            onImport={({ title: t, description: d, externalSource: es, externalSourceId: esi }) => {
-              setTitle(t)
-              setDescription(d)
-              setExternalSource(es)
-              setExternalSourceId(esi)
-            }}
-          />
+          <div className="flex items-center gap-2">
+            <IntegrationImportButtons
+              onImport={({ title: t, description: d, externalSource: es, externalSourceId: esi }) => {
+                setTitle(t)
+                setDescription(d)
+                setExternalSource(es)
+                setExternalSourceId(esi)
+              }}
+            />
+            <WorkflowSelect workspaceId={workspaceId!} value={workflowId} onChange={setWorkflowId} />
+          </div>
           <button
             className="bg-indigo-600 text-white px-4 py-2 rounded"
-            onClick={() => createTicket.mutate({ projectId: projectId!, title, description, externalSource, externalSourceId })}
+            onClick={() => createTicket.mutate({ projectId: projectId!, title, description, workflowId: workflowId || undefined, externalSource, externalSourceId })}
           >
             Add Ticket
           </button>
