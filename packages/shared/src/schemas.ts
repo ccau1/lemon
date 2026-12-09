@@ -1,9 +1,11 @@
 import { z } from "zod";
+import {
+  actionMessageSchema,
+  stepActionSchema,
+  triggerStageSchema,
+} from "./schemas/actions.js";
 
-export const actionMessageSchema = z.object({
-  role: z.enum(["system", "user", "assistant"]),
-  content: z.string(),
-});
+export * from "./schemas/actions.js";
 
 export const workflowStepSchema = z.enum([
   "spec",
@@ -36,6 +38,7 @@ export const workspaceSchema = z.object({
   id: z.string(),
   name: z.string(),
   path: z.string(),
+  repoPath: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -102,7 +105,12 @@ export const modelConfigSchema = z.object({
 });
 
 export const settingsSchema = z.object({
-  actions: z.record(z.string(), z.array(actionMessageSchema)).default({}),
+  actions: z
+    .record(
+      z.string(),
+      z.union([z.array(actionMessageSchema), z.array(stepActionSchema)])
+    )
+    .default({}),
   autoApprove: z.object({
     spec: z.boolean().default(false),
     plan: z.boolean().default(false),
@@ -133,6 +141,18 @@ export const settingsSchema = z.object({
   }),
   theme: z.string().default("dark"),
   stepModelOverrides: z.record(z.string(), z.record(workflowStepSchema, z.string())).default({}),
-  triggers: z.record(z.string(), z.array(z.string())).default({}),
+  triggers: z.record(z.string(), triggerStageSchema).default({}),
   externalUrl: z.string().optional(),
+  repoPath: z.string().optional(),
+  clonePerTicket: z.boolean().default(false),
+  cloneDir: z.string().optional(),
+  baseBranch: z.string().default("main"),
+  remote: z.string().default("origin"),
+  isolationMode: z.enum(["clone", "worktree"]).default("clone"),
+  shallowClone: z.boolean().default(false),
+  cloneCacheDir: z.string().optional(),
+  maxConcurrentClones: z.number().default(2),
+  cloneRetentionDays: z.number().default(7),
+  autoCleanClone: z.boolean().default(false),
+  ide: z.string().optional(),
 });

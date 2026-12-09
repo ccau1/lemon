@@ -117,6 +117,12 @@ export function buildApiClient(connection: Connection) {
         body: JSON.stringify({ answer }),
       }),
 
+    answerTicketQuestions: (workspaceId: string, ticketId: string, answers: Array<{ question: string; answer: string }>) =>
+      fetchJson(baseUrl, `/tickets/${ticketId}/answers?workspaceId=${encodeURIComponent(workspaceId)}`, {
+        method: "POST",
+        body: JSON.stringify({ answers }),
+      }),
+
     steerTicket: (workspaceId: string, ticketId: string, message: string) =>
       fetchJson(baseUrl, `/tickets/${ticketId}/steer?workspaceId=${encodeURIComponent(workspaceId)}`, {
         method: "POST",

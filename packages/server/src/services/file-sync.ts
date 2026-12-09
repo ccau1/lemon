@@ -12,6 +12,9 @@ export type TaskItem = {
   errorMessage?: string;
   result?: string;
   thoughts?: string;
+  model?: string;
+  createdAt?: string;
+  updatedAt?: string;
 };
 
 export type ThreadMessage = {
@@ -19,6 +22,8 @@ export type ThreadMessage = {
   content: string;
   modelId?: string;
   step?: string;
+  /** artifact = pipeline-generated document, revision = chat rewrite that was saved to file, chat = conversational answer (not saved) */
+  kind?: "artifact" | "revision" | "chat";
   createdAt?: string;
 };
 
@@ -33,13 +38,16 @@ export type TicketState = {
   errorMessage?: string | null;
   forceStep?: string | null;
   outdatedSteps?: string[];
+  /** @deprecated legacy single question — superseded by pendingQuestions */
   pendingQuestion?: PendingQuestion | null;
+  pendingQuestions?: PendingQuestion[] | null;
   steering?: string[];
 };
 
 export type TicketConf = {
   autoApprove?: Partial<Record<string, boolean>>;
   triggers?: Record<string, string[]>;
+  models?: Partial<Record<string, string>>;
 };
 
 const steps: string[] = ["spec", "plan", "tasks", "implement", "done"];
@@ -92,6 +100,64 @@ export function ensureTicketDir(workspacePath: string, ticketId: string): string
     fs.mkdirSync(dir, { recursive: true });
   }
   return dir;
+}
+
+/**
+ * Side-band files (state, conf, logs) live in `.conf/` so artifact files
+ * (spec.md, plan.md, tasks.*, implement.md) stand out at the ticket root.
+ */
+function resolveConfDir(rootDir: string): string {
+  const dir = path.join(rootDir, ".conf");
+  if (fs.existsSync(dir) && fs.statSync(dir).isFile()) {
+    // Legacy ticket-conf file occupies the path — move it inside as ticket.conf
+    const tmp = `${dir}.migrate-tmp`;
+    try {
+      fs.renameSync(dir, tmp);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.renameSync(tmp, path.join(dir, "ticket.conf"));
+    } catch {
+      // leave as is; reads fall back to the legacy file
+    }
+  } else if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+export function ensureTicketConfDir(workspacePath: string, ticketId: string): string {
+  return resolveConfDir(ticketDir(workspacePath, ticketId));
+}
+
+/** Migrate a legacy root-level file into `.conf/` on first access. */
+function migrateToConfDir(rootDir: string, confDir: string, fileName: string): void {
+  const legacy = path.join(rootDir, fileName);
+  const target = path.join(confDir, fileName);
+  if (fs.existsSync(legacy) && !fs.existsSync(target)) {
+    try {
+      resolveConfDir(rootDir);
+      fs.renameSync(legacy, target);
+    } catch {
+      // leave legacy in place; reads fall back below
+    }
+  }
+}
+
+/** One-shot sweep: move side-band files into `.conf/` for every ticket (and archived ticket) in a workspace. */
+export function migrateAllTicketConfDirs(workspacePath: string): void {
+  const ticketsRoot = path.join(workspacePath, ".lemon", "tickets");
+  if (!fs.existsSync(ticketsRoot)) return;
+  for (const entry of fs.readdirSync(ticketsRoot)) {
+    const dir = path.join(ticketsRoot, entry);
+    try {
+      if (!fs.statSync(dir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const confDir = resolveConfDir(dir);
+    for (const fileName of ["thread.jsonl", "activity.jsonl", ".lmstate"]) {
+      migrateToConfDir(dir, confDir, fileName);
+    }
+  }
 }
 
 export function hasStepArtifact(workspacePath: string, ticketId: string, step: string): boolean {
@@ -159,7 +225,10 @@ export function writeTasks(workspacePath: string, ticketId: string, tasks: TaskI
 }
 
 export function readThread(workspacePath: string, ticketId: string): ThreadMessage[] {
-  const filePath = path.join(ticketDir(workspacePath, ticketId), "thread.jsonl");
+  const rootDir = ticketDir(workspacePath, ticketId);
+  const confDir = path.join(rootDir, ".conf");
+  migrateToConfDir(rootDir, confDir, "thread.jsonl");
+  const filePath = path.join(confDir, "thread.jsonl");
   if (!fs.existsSync(filePath)) return [];
   const lines = fs.readFileSync(filePath, "utf-8").split("\n").filter((l) => l.trim());
   const messages: ThreadMessage[] = [];
@@ -178,15 +247,15 @@ export function appendThreadMessages(
   ticketId: string,
   messages: ThreadMessage[]
 ): void {
-  const dir = ensureTicketDir(workspacePath, ticketId);
-  const filePath = path.join(dir, "thread.jsonl");
+  const confDir = ensureTicketConfDir(workspacePath, ticketId);
+  const filePath = path.join(confDir, "thread.jsonl");
   const now = new Date().toISOString();
   const lines = messages.map((m) => JSON.stringify({ ...m, createdAt: m.createdAt ?? now })).join("\n");
   fs.appendFileSync(filePath, lines + "\n", "utf-8");
 }
 
 export function deleteThread(workspacePath: string, ticketId: string): void {
-  const filePath = path.join(ticketDir(workspacePath, ticketId), "thread.jsonl");
+  const filePath = path.join(ticketDir(workspacePath, ticketId), ".conf", "thread.jsonl");
   if (fs.existsSync(filePath)) {
     fs.unlinkSync(filePath);
   }
@@ -280,7 +349,10 @@ export function readOutdatedSteps(workspacePath: string, ticketId: string): stri
 }
 
 export function readTicketState(workspacePath: string, ticketId: string): TicketState {
-  const filePath = path.join(ticketDir(workspacePath, ticketId), ".lmstate");
+  const rootDir = ticketDir(workspacePath, ticketId);
+  const confDir = path.join(rootDir, ".conf");
+  migrateToConfDir(rootDir, confDir, ".lmstate");
+  const filePath = path.join(confDir, ".lmstate");
   if (!fs.existsSync(filePath)) return {};
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf-8")) as TicketState;
@@ -290,14 +362,16 @@ export function readTicketState(workspacePath: string, ticketId: string): Ticket
 }
 
 export function writeTicketState(workspacePath: string, ticketId: string, state: TicketState): void {
-  const dir = ensureTicketDir(workspacePath, ticketId);
+  const confDir = ensureTicketConfDir(workspacePath, ticketId);
   const existing = readTicketState(workspacePath, ticketId);
   const merged = { ...existing, ...state };
-  console.log(`[writeTicketState] ticket=${ticketId} existing=${JSON.stringify(existing)} incoming=${JSON.stringify(state)} merged=${JSON.stringify(merged)}`);
-  fs.writeFileSync(path.join(dir, ".lmstate"), JSON.stringify(merged, null, 2), "utf-8");
+  fs.writeFileSync(path.join(confDir, ".lmstate"), JSON.stringify(merged, null, 2), "utf-8");
 }
 
-export function readTicketConf(workspacePath: string, ticketId: string): TicketConf {  const filePath = path.join(ticketDir(workspacePath, ticketId), ".conf");
+export function readTicketConf(workspacePath: string, ticketId: string): TicketConf {
+  const rootDir = ticketDir(workspacePath, ticketId);
+  const confDir = resolveConfDir(rootDir);
+  const filePath = path.join(confDir, "ticket.conf");
   if (!fs.existsSync(filePath)) return {};
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf-8")) as TicketConf;
@@ -307,8 +381,8 @@ export function readTicketConf(workspacePath: string, ticketId: string): TicketC
 }
 
 export function writeTicketConf(workspacePath: string, ticketId: string, conf: TicketConf): void {
-  const dir = ensureTicketDir(workspacePath, ticketId);
-  fs.writeFileSync(path.join(dir, ".conf"), JSON.stringify(conf, null, 2), "utf-8");
+  const confDir = ensureTicketConfDir(workspacePath, ticketId);
+  fs.writeFileSync(path.join(confDir, "ticket.conf"), JSON.stringify(conf, null, 2), "utf-8");
 }
 
 export function pushSteeringNote(workspacePath: string, ticketId: string, note: string): void {
@@ -334,13 +408,16 @@ export type ActivityEvent = {
 };
 
 export function appendActivity(workspacePath: string, ticketId: string, event: Omit<ActivityEvent, "ts">): void {
-  const dir = ensureTicketDir(workspacePath, ticketId);
-  const filePath = path.join(dir, "activity.jsonl");
+  const confDir = ensureTicketConfDir(workspacePath, ticketId);
+  const filePath = path.join(confDir, "activity.jsonl");
   fs.appendFileSync(filePath, JSON.stringify({ ...event, ts: new Date().toISOString() }) + "\n", "utf-8");
 }
 
 export function readActivity(workspacePath: string, ticketId: string): ActivityEvent[] {
-  const filePath = path.join(ticketDir(workspacePath, ticketId), "activity.jsonl");
+  const rootDir = ticketDir(workspacePath, ticketId);
+  const confDir = path.join(rootDir, ".conf");
+  migrateToConfDir(rootDir, confDir, "activity.jsonl");
+  const filePath = path.join(confDir, "activity.jsonl");
   if (!fs.existsSync(filePath)) return [];
   const events: ActivityEvent[] = [];
   for (const line of fs.readFileSync(filePath, "utf-8").split("\n")) {

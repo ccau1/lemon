@@ -252,3 +252,28 @@ export async function ticketBack(
   const result = await client.stepBackTicket(workspaceId, ticketId);
   console.log("Ticket stepped back to:", result.newStatus);
 }
+
+export async function ticketSetModel(
+  client: ApiClient,
+  workspaceId: string,
+  ticketId: string,
+  step: string,
+  modelId: string
+) {
+  const details: any = await client.getTicketDetails(workspaceId, ticketId);
+  const currentModels = details?.ticket?.models ?? {};
+  const updatedModels = { ...currentModels, [step]: modelId };
+  await client.updateTicket(workspaceId, ticketId, { models: updatedModels });
+  console.log(`Set ticket ${ticketId} model for step '${step}' to '${modelId}'`);
+}
+
+export async function taskSetModel(
+  client: ApiClient,
+  workspaceId: string,
+  ticketId: string,
+  taskId: string,
+  modelId: string
+) {
+  await client.updateTask(workspaceId, ticketId, taskId, { model: modelId });
+  console.log(`Set task ${taskId} model to '${modelId}'`);
+}

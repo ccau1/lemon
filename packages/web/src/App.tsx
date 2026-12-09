@@ -107,7 +107,6 @@ function WebSocketListener() {
         pendingRef.current.tickets = true
         if (workspaceId) {
           pendingRef.current.projects = workspaceId
-          pendingRef.current.ticketDetails = { workspaceId, ticketId }
         }
         if (timerRef.current) {
           clearTimeout(timerRef.current)
@@ -117,6 +116,15 @@ function WebSocketListener() {
       }
       if (event === 'device:updated') {
         queryClient.invalidateQueries({ queryKey: ['devices'] })
+        return
+      }
+      // Live activity stream (drafting/thoughts/wrote) — refresh the feed immediately
+      if (event === 'ticket:activity') {
+        const { workspaceId, ticketId } = payload || {}
+        if (workspaceId && ticketId) {
+          queryClient.invalidateQueries({ queryKey: ['ticketActivity', workspaceId, ticketId] })
+          queryClient.invalidateQueries({ queryKey: ['ticketActivityEvents', workspaceId, ticketId] })
+        }
         return
       }
 

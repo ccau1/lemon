@@ -2,9 +2,29 @@ import fs from "fs";
 import path from "path";
 import yaml from "js-yaml";
 import { z } from "zod";
-import { settingsSchema, actionMessageSchema, type Settings, type WorkflowStep, type ActionMessage } from "@lemon/shared";
+import { settingsSchema, actionMessageSchema, stepActionSchema, type Settings, type WorkflowStep, type ActionMessage, type StepAction } from "@lemon/shared";
 
-const actionsSchema = z.record(z.string(), z.array(actionMessageSchema));
+// actions.yaml values: legacy LLM message arrays or typed step-action arrays
+const actionsSchema = z.record(
+  z.string(),
+  z.union([z.array(actionMessageSchema), z.array(stepActionSchema)])
+);
+
+// Normalize legacy message arrays to typed llm actions so downstream
+// consumers only ever see StepAction[]
+export function normalizeActions(
+  raw: Record<string, ActionMessage[] | StepAction[]>
+): Record<string, StepAction[]> {
+  const result: Record<string, StepAction[]> = {};
+  for (const [name, value] of Object.entries(raw)) {
+    if (value.length > 0 && "role" in value[0]) {
+      result[name] = [{ type: "llm", messages: value as ActionMessage[] }];
+    } else {
+      result[name] = value as StepAction[];
+    }
+  }
+  return result;
+}
 
 export class ConfigManager {
   constructor(
@@ -48,7 +68,9 @@ export class ConfigManager {
   readGlobal(): Settings {
     const raw = this.readYamlFile(this.globalPath());
     if (!raw) return this.defaults();
-    return this.parse(raw);
+    const settings = this.parse(raw);
+    settings.actions = normalizeActions(settings.actions);
+    return settings;
   }
 
   readWorkspace(workspaceId: string): Partial<Settings> {
@@ -58,9 +80,13 @@ export class ConfigManager {
     const repoActionsRaw = this.readYamlFile(this.repoActionsPath(workspaceId));
 
     const dataConfig = dataConfigRaw ? this.parsePartial(dataConfigRaw) : {};
-    const dataActions = dataActionsRaw ? { actions: actionsSchema.parse(dataActionsRaw) } : {};
+    const dataActions = dataActionsRaw
+      ? { actions: normalizeActions(actionsSchema.parse(dataActionsRaw)) }
+      : {};
     const repoConfig = repoWorkspaceRaw ? this.parsePartial(repoWorkspaceRaw) : {};
-    const repoActions = repoActionsRaw ? { actions: actionsSchema.parse(repoActionsRaw) } : {};
+    const repoActions = repoActionsRaw
+      ? { actions: normalizeActions(actionsSchema.parse(repoActionsRaw)) }
+      : {};
 
     return this.mergeSettingsPartials(dataConfig, dataActions, repoConfig, repoActions);
   }
@@ -89,6 +115,18 @@ export class ConfigManager {
       stepModelOverrides: this.mergeStepModelOverrides(global.stepModelOverrides, workspace.stepModelOverrides),
       triggers: { ...global.triggers, ...workspace.triggers },
       externalUrl: workspace.externalUrl ?? global.externalUrl,
+      repoPath: workspace.repoPath ?? global.repoPath,
+      clonePerTicket: workspace.clonePerTicket ?? global.clonePerTicket,
+      cloneDir: workspace.cloneDir ?? global.cloneDir,
+      baseBranch: workspace.baseBranch ?? global.baseBranch,
+      remote: workspace.remote ?? global.remote,
+      isolationMode: workspace.isolationMode ?? global.isolationMode,
+      shallowClone: workspace.shallowClone ?? global.shallowClone,
+      cloneCacheDir: workspace.cloneCacheDir ?? global.cloneCacheDir,
+      maxConcurrentClones: workspace.maxConcurrentClones ?? global.maxConcurrentClones,
+      cloneRetentionDays: workspace.cloneRetentionDays ?? global.cloneRetentionDays,
+      autoCleanClone: workspace.autoCleanClone ?? global.autoCleanClone,
+      ide: workspace.ide ?? global.ide,
     };
   }
 
@@ -136,6 +174,42 @@ export class ConfigManager {
       }
       if (partial.externalUrl !== undefined) {
         result.externalUrl = partial.externalUrl;
+      }
+      if (partial.repoPath !== undefined) {
+        result.repoPath = partial.repoPath;
+      }
+      if (partial.clonePerTicket !== undefined) {
+        result.clonePerTicket = partial.clonePerTicket;
+      }
+      if (partial.cloneDir !== undefined) {
+        result.cloneDir = partial.cloneDir;
+      }
+      if (partial.baseBranch !== undefined) {
+        result.baseBranch = partial.baseBranch;
+      }
+      if (partial.remote !== undefined) {
+        result.remote = partial.remote;
+      }
+      if (partial.isolationMode !== undefined) {
+        result.isolationMode = partial.isolationMode;
+      }
+      if (partial.shallowClone !== undefined) {
+        result.shallowClone = partial.shallowClone;
+      }
+      if (partial.cloneCacheDir !== undefined) {
+        result.cloneCacheDir = partial.cloneCacheDir;
+      }
+      if (partial.maxConcurrentClones !== undefined) {
+        result.maxConcurrentClones = partial.maxConcurrentClones;
+      }
+      if (partial.cloneRetentionDays !== undefined) {
+        result.cloneRetentionDays = partial.cloneRetentionDays;
+      }
+      if (partial.autoCleanClone !== undefined) {
+        result.autoCleanClone = partial.autoCleanClone;
+      }
+      if (partial.ide !== undefined) {
+        result.ide = partial.ide;
       }
     }
     return result;
@@ -205,6 +279,14 @@ export class ConfigManager {
       },
       theme: "dark",
       triggers: {},
+      clonePerTicket: false,
+      baseBranch: "main",
+      remote: "origin",
+      isolationMode: "clone",
+      shallowClone: false,
+      maxConcurrentClones: 2,
+      cloneRetentionDays: 7,
+      autoCleanClone: false,
     };
   }
 
@@ -214,12 +296,16 @@ export class ConfigManager {
     for (const key of Object.keys(raw)) {
       if (raw[key] === null) delete raw[key];
     }
-    return settingsSchema.parse(raw);
+    // Layer raw config over defaults so partial global configs (e.g. missing
+    // autoApprove) still parse; user-set keys always win.
+    const parsed = settingsSchema.parse({ ...this.defaults(), ...raw });
+    parsed.actions = normalizeActions(parsed.actions);
+    return parsed;
   }
 
-  resolveAllActions(): Record<string, ActionMessage[]> {
+  resolveAllActions(): Settings["actions"] {
     const global = this.readGlobal();
-    const result: Record<string, ActionMessage[]> = { ...global.actions };
+    const result: Settings["actions"] = { ...global.actions };
     const workspacesDir = path.join(this.dataDir, "workspaces");
     if (fs.existsSync(workspacesDir)) {
       for (const id of fs.readdirSync(workspacesDir)) {
@@ -236,6 +322,8 @@ export class ConfigManager {
   }
 
   private parsePartial(raw: Record<string, unknown>): Partial<Settings> {
-    return settingsSchema.partial().parse(raw);
+    const parsed = settingsSchema.partial().parse(raw);
+    if (parsed.actions) parsed.actions = normalizeActions(parsed.actions);
+    return parsed;
   }
 }

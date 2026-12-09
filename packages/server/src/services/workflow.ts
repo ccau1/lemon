@@ -89,9 +89,9 @@ export function stripPreamble(content: string): string {
 }
 
 export const defaultPrompts: Record<string, string> = {
-  spec: "You are an expert product manager. Write a clear, concise product spec in markdown. Use the following sections with ATX headings: # Title, ## Overview, ## In Scope, ## Out of Scope, ## Technical Requirements, ## File Structure, ## Acceptance Criteria. Use bullet lists under each section. Wrap file trees in triple backticks. Use the provided workspace context (README, docs, config files) to keep the spec realistic for the existing codebase. Do not include preamble like 'Here is the final spec:'; output only the markdown. If anything is unclear and you need to ask a clarifying question before writing the spec, respond with ONLY the text \"QUESTION: <your question here>\". Otherwise, write the complete spec.",
-  plan: "You are a senior software architect. Given a spec, write a high-level implementation plan in markdown. Use the following sections with ATX headings: # Title, ## Overview, ## Key Files / Changes, ## Step-by-step Implementation, ## Testing Strategy, ## Risks and Considerations. Use bullet lists and numbered lists where appropriate. Wrap file trees or code snippets in triple backticks. Do not include preamble like 'Here is the plan:'; output only the markdown. If anything is unclear and you need to ask a clarifying question before writing the plan, respond with ONLY the text \"QUESTION: <your question here>\". Otherwise, write the complete plan.",
-  tasks: 'You are a project manager. Given a plan, break it into a list of implementation tasks. Each task has a concise title (one line, under 8 words) and a detailed description (indented lines below). The description must be significantly more detailed than the title — include specific file paths, exact values, expected behavior, and constraints. The description must be self-contained so the task can run independently without reading other tasks. Format:\n- [ ] Short task title\n  Detailed description with specifics...\n- [ ] Another short title\n  Its detailed description...\nDo not include preamble; output only the markdown checklist. If anything is unclear and you need to ask a clarifying question before writing the tasks, respond with ONLY the text "QUESTION: <your question here>".',
+  spec: "You are an expert product manager. Write a clear, concise product spec in markdown. Use the following sections with ATX headings: # Title, ## Overview, ## In Scope, ## Out of Scope, ## Technical Requirements, ## File Structure, ## Acceptance Criteria. Use bullet lists under each section. Wrap file trees in triple backticks. Use the provided workspace context (README, docs, config files) to keep the spec realistic for the existing codebase. Do not include preamble like 'Here is the final spec:'; output only the markdown. If anything is unclear and you need to ask a clarifying question before writing the spec, respond with ONLY lines of the form \"QUESTION: <question>\" (one question per line, ask as many as needed). Otherwise, write the complete spec.",
+  plan: "You are a senior software architect. Given a spec, write a high-level implementation plan in markdown. Use the following sections with ATX headings: # Title, ## Overview, ## Key Files / Changes, ## Step-by-step Implementation, ## Testing Strategy, ## Risks and Considerations. Use bullet lists and numbered lists where appropriate. Wrap file trees or code snippets in triple backticks. Do not include preamble like 'Here is the plan:'; output only the markdown. If anything is unclear and you need to ask a clarifying question before writing the plan, respond with ONLY lines of the form \"QUESTION: <question>\" (one question per line, ask as many as needed). Otherwise, write the complete plan.",
+  tasks: 'You are a project manager. Given a plan, break it into a list of implementation tasks. Each task has a concise title (one line, under 8 words) and a detailed description (indented lines below). The description must be significantly more detailed than the title — include specific file paths, exact values, expected behavior, and constraints. The description must be self-contained so the task can run independently without reading other tasks. Format:\n- [ ] Short task title\n  Detailed description with specifics...\n- [ ] Another short title\n  Its detailed description...\nDo not include preamble; output only the markdown checklist. If anything is unclear and you need to ask a clarifying question before writing the tasks, respond with ONLY lines of the form "QUESTION: <question>" (one question per line, ask as many as needed).',
   implement: "You are a senior engineer. Given the tasks, describe the implementation approach, key code changes, and file names in markdown. Do not include preamble like 'Here is the implementation:'; output only the markdown.",
   done: "",
 };
@@ -110,6 +110,12 @@ const defaultConcernPrompts: Record<string, string> = {
 export function parseQuestion(content: string): string | undefined {
   const match = content.trim().match(/^QUESTION:\s*([\s\S]+)$/i);
   return match ? match[1].trim() : undefined;
+}
+
+export function parseQuestions(content: string): string[] {
+  const matches = content.trim().match(/^QUESTION:\s*.+$/gim);
+  if (!matches) return [];
+  return matches.map((m) => m.replace(/^QUESTION:\s*/i, "").trim()).filter((q) => q.length > 0);
 }
 
 export function isValidContent(step: string, content: string): boolean {
@@ -628,7 +634,7 @@ export class WorkflowEngine {
 
     const db = this.getDb(workspaceId);
     const ticket = await db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
-    const model = await this.llm.resolveModel(workspaceId, ticket?.projectId ?? "", "implement");
+    const model = await this.resolveStepModel(workspaceId, ticket?.projectId ?? "", { id: "implement" }, ticketId);
     if (!model) return { allowed: true }; // no model configured, allow fallback
 
     const messages = this.buildStartEarlyValidationPrompt(earlyTask, priorTasks);
@@ -886,10 +892,26 @@ export class WorkflowEngine {
     }
   }
 
-  private async resolveStepModel(    workspaceId: string,
+  private async resolveStepModel(
+    workspaceId: string,
     projectId: string,
-    stepDef: WorkflowStepDef
+    stepDef: WorkflowStepDef,
+    ticketId?: string
   ) {
+    if (ticketId) {
+      const ws = this.workspaces.get(workspaceId);
+      if (ws) {
+        const conf = readTicketConf(ws.path, ticketId);
+        const ticketModelId =
+          conf.models?.[stepDef.id] ||
+          (stepDef.id === "implement" ? conf.models?.["tasks"] : undefined) ||
+          (stepDef.id === "tasks" ? conf.models?.["implement"] : undefined);
+        if (ticketModelId) {
+          const m = this.llm.getModelById(ticketModelId);
+          if (m) return m;
+        }
+      }
+    }
     if (stepDef.model) {
       const pinned = this.llm.getModelById(stepDef.model);
       if (pinned) return pinned;
@@ -910,55 +932,107 @@ export class WorkflowEngine {
     return true;
   }
 
-  private async handleQuestion(
+  private async handleQuestions(
     workspaceId: string,
     ticket: { id: string; projectId: string; title: string; description: string; workflowId?: string | null },
     stepDef: WorkflowStepDef,
-    question: string,
+    questions: string[],
     messages: Array<{ role: "system" | "user"; content: string }>,
     model: ModelConfig,
     signal: AbortSignal | undefined,
-    allowCoordinator: boolean
-  ): Promise<"answered" | "paused"> {
+    mode: "pause" | "coordinator" | "never",
+    canRetry: boolean
+  ): Promise<"answered" | "paused" | "exhausted"> {
     const ws = this.workspaces.get(workspaceId);
     const step = stepDef.id;
     if (ws) {
       await appendThreadMessages(ws.path, ticket.id, [
         ...messages.map((m) => ({ ...m, modelId: model.id, step })),
-        { role: "assistant", content: `QUESTION: ${question}`, modelId: model.id, step },
+        ...questions.map((q) => ({ role: "assistant" as const, content: `QUESTION: ${q}`, modelId: model.id, step })),
       ]);
-      this.logActivity(workspaceId, ticket.id, step, `Asked: ${question}`);
+      this.logActivity(workspaceId, ticket.id, step, questions.length === 1 ? `Asked: ${questions[0]}` : `Asked ${questions.length} questions`);
     }
-    if (allowCoordinator && this.coordinator && ws) {
-      const context = await this.buildContext(workspaceId, ticket, stepDef);
-      const answer = await this.coordinator.tryAnswerQuestion(
-        model,
-        { ticketTitle: ticket.title, ticketDescription: ticket.description, step, question, context },
-        ws.path,
-        signal
-      );
-      if (answer) {
-        await appendThreadMessages(ws.path, ticket.id, [
-          { role: "user", content: `ANSWER (coordinator): ${answer}`, modelId: model.id, step },
-        ]);
-        this.logActivity(workspaceId, ticket.id, step, `Coordinator answered: ${answer}`, "action", "done");
-        this.broadcast("ticket:question_answered", { workspaceId, ticketId: ticket.id, step, question, answer, by: "coordinator" });
-        return "answered";
+
+    // never = full automation: answer with "proceed" guidance, never block on a human
+    if (mode === "never") {
+      if (!canRetry) {
+        this.logActivity(workspaceId, ticket.id, step, "Question retry budget exhausted — leaving for review", "action", "error");
+        return "exhausted";
       }
-      this.logActivity(workspaceId, ticket.id, step, "Coordinator could not answer — escalating to human");
+      if (ws) {
+        await appendThreadMessages(ws.path, ticket.id, questions.map((q) => ({
+          role: "user" as const,
+          content: "ANSWER (auto): Proceed with reasonable assumptions; do not ask again.",
+          modelId: model.id,
+          step,
+        })));
+      }
+      this.logActivity(workspaceId, ticket.id, step, "Auto-answered (ask-human disabled): proceeding with assumptions");
+      return "answered";
     }
+
+    const unanswered: string[] = [];
+    if (mode === "coordinator" && canRetry && this.coordinator && ws) {
+      const context = await this.buildContext(workspaceId, ticket, stepDef);
+      for (const q of questions) {
+        const answer = await this.coordinator.tryAnswerQuestion(
+          model,
+          { ticketTitle: ticket.title, ticketDescription: ticket.description, step, question: q, context },
+          ws.path,
+          signal
+        );
+        if (answer) {
+          await appendThreadMessages(ws.path, ticket.id, [
+            { role: "user", content: `ANSWER (coordinator): ${answer}`, modelId: model.id, step },
+          ]);
+          this.logActivity(workspaceId, ticket.id, step, `Coordinator answered: ${answer}`, "action", "done");
+          this.broadcast("ticket:question_answered", { workspaceId, ticketId: ticket.id, step, question: q, answer, by: "coordinator" });
+        } else {
+          unanswered.push(q);
+        }
+      }
+      if (unanswered.length === 0) return "answered";
+      this.logActivity(workspaceId, ticket.id, step, `${unanswered.length} question${unanswered.length === 1 ? "" : "s"} need a human`);
+    } else {
+      unanswered.push(...questions);
+    }
+
+    const askedAt = new Date().toISOString();
     if (ws) {
       writeTicketState(ws.path, ticket.id, {
-        pendingQuestion: { from: step, question, askedAt: new Date().toISOString() },
+        pendingQuestion: null,
+        pendingQuestions: unanswered.map((q) => ({ from: step, question: q, askedAt })),
       });
     }
     const db = this.getDb(workspaceId);
     await db
       .update(tickets)
-      .set({ state: "awaiting_input", status: "pending", updatedAt: new Date().toISOString() })
+      .set({ state: "awaiting_input", status: "pending", updatedAt: askedAt })
       .where(eq(tickets.id, ticket.id));
-    this.broadcast("ticket:question", { workspaceId, ticketId: ticket.id, step, question });
+    this.broadcast("ticket:question", { workspaceId, ticketId: ticket.id, step, count: unanswered.length });
+    // Fire-and-forget: let actions (notifications, webhooks) react without
+    // interfering with the awaiting_input pause
+    this.dispatchNotify("ticketQuestion", workspaceId, ticket.id, step, { count: unanswered.length });
     return "paused";
+  }
+
+  private async dispatchNotify(
+    event: IntegrationEventName,
+    workspaceId: string,
+    ticketId: string,
+    step: string,
+    extra?: Record<string, unknown>
+  ): Promise<void> {
+    try {
+      if (this.dispatcher) {
+        await this.dispatcher.dispatch(event, { workspaceId, ticketId, step, ...extra });
+      }
+      if (this.actionTriggerService) {
+        await this.actionTriggerService.onEvent(event, { workspaceId, ticketId, step });
+      }
+    } catch {
+      // notification path must never break the pipeline
+    }
   }
 
   private logActivity(
@@ -995,6 +1069,43 @@ export class WorkflowEngine {
     return notes;
   }
 
+  private readPendingQuestions(wsPath: string, ticketId: string): Array<{ from: string; question: string; askedAt: string }> {
+    const state = readTicketState(wsPath, ticketId);
+    if (state.pendingQuestions?.length) return state.pendingQuestions;
+    if (state.pendingQuestion) return [state.pendingQuestion];
+    return [];
+  }
+
+  async answerTicketQuestions(
+    workspaceId: string,
+    ticketId: string,
+    answers: Array<{ question: string; answer: string }>
+  ): Promise<void> {
+    const db = this.getDb(workspaceId);
+    const ticket = await db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
+    if (!ticket) throw new Error("Ticket not found");
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) throw new Error("Workspace not found");
+
+    const pending = this.readPendingQuestions(ws.path, ticketId);
+    if (pending.length === 0) throw new Error("No pending questions for this ticket");
+    const step = pending[0].from;
+
+    await appendThreadMessages(ws.path, ticketId, answers.map((a) => ({
+      role: "user" as const,
+      content: `ANSWER: ${a.answer || "No strong preference — use your judgment."}`,
+      step,
+    })));
+    writeTicketState(ws.path, ticketId, { pendingQuestion: null, pendingQuestions: null, errorStep: null, errorMessage: null });
+    await db
+      .update(tickets)
+      .set({ state: "idle", status: "pending", updatedAt: new Date().toISOString() })
+      .where(eq(tickets.id, ticketId));
+    this.logActivity(workspaceId, ticketId, step, `Human answered ${answers.length} question${answers.length === 1 ? "" : "s"}`);
+    this.broadcast("ticket:question_answered", { workspaceId, ticketId, step, count: answers.length, by: "human" });
+    this.runTicket(workspaceId, ticketId).catch(() => {});
+  }
+
   async answerTicketQuestion(workspaceId: string, ticketId: string, answer: string): Promise<void> {
     const db = this.getDb(workspaceId);
     const ticket = await db.query.tickets.findFirst({ where: eq(tickets.id, ticketId) });
@@ -1002,19 +1113,28 @@ export class WorkflowEngine {
     const ws = this.workspaces.get(workspaceId);
     if (!ws) throw new Error("Workspace not found");
 
-    const state = readTicketState(ws.path, ticketId);
-    const pending = state.pendingQuestion;
-    if (!pending) throw new Error("No pending question for this ticket");
+    const pending = this.readPendingQuestions(ws.path, ticketId);
+    if (pending.length === 0) throw new Error("No pending question for this ticket");
+    const [head, ...rest] = pending;
 
     await appendThreadMessages(ws.path, ticketId, [
-      { role: "user", content: `ANSWER: ${answer}`, step: pending.from },
+      { role: "user", content: `ANSWER: ${answer}`, step: head.from },
     ]);
-    writeTicketState(ws.path, ticketId, { pendingQuestion: null, errorStep: null, errorMessage: null });
+    this.logActivity(workspaceId, ticketId, head.from, `Human answered: ${answer}`);
+    this.broadcast("ticket:question_answered", { workspaceId, ticketId, step: head.from, question: head.question, answer, by: "human" });
+
+    if (rest.length > 0) {
+      // More questions remain in the queue — stay paused
+      writeTicketState(ws.path, ticketId, { pendingQuestion: null, pendingQuestions: rest });
+      this.broadcast("ticket:question", { workspaceId, ticketId, step: head.from, count: rest.length });
+      return;
+    }
+
+    writeTicketState(ws.path, ticketId, { pendingQuestion: null, pendingQuestions: null, errorStep: null, errorMessage: null });
     await db
       .update(tickets)
       .set({ state: "idle", status: "pending", updatedAt: new Date().toISOString() })
       .where(eq(tickets.id, ticketId));
-    this.broadcast("ticket:question_answered", { workspaceId, ticketId, step: pending.from, question: pending.question, answer, by: "human" });
     this.runTicket(workspaceId, ticketId).catch(() => {});
   }
 
@@ -1114,7 +1234,7 @@ export class WorkflowEngine {
     const ws = this.workspaces.get(workspaceId);
     if (!ws) return;
 
-    const model = await this.resolveStepModel(workspaceId, ticket.projectId, stepDef);
+    const model = await this.resolveStepModel(workspaceId, ticket.projectId, stepDef, ticket.id);
     if (!model) return;
     const signal = this.abortControllers.get(ticket.id)?.signal;
     const passed = new Set<string>();
@@ -1162,6 +1282,9 @@ export class WorkflowEngine {
           workspaceId,
           ticketId: ticket.id,
           step: stepDef.id,
+          failedConcerns: failed.map((f) => f.concernId),
+        });
+        this.dispatchNotify("ticketVerifyIncomplete", workspaceId, ticket.id, stepDef.id, {
           failedConcerns: failed.map((f) => f.concernId),
         });
         return;
@@ -1324,7 +1447,7 @@ export class WorkflowEngine {
     const ws = this.workspaces.get(workspaceId);
     if (!ws) throw new Error("Workspace not found");
 
-    const model = await this.resolveStepModel(workspaceId, ticket.projectId, stepDef);
+    const model = await this.resolveStepModel(workspaceId, ticket.projectId, stepDef, ticket.id);
     if (!model) throw new Error(`No model configured for step ${step}`);
 
     const context = await this.buildContext(workspaceId, ticket, stepDef);
@@ -1332,13 +1455,35 @@ export class WorkflowEngine {
     const threadMessages = await getThreadMessages(ws.path, ticket.id, model.id, step);
     const signal = this.abortControllers.get(ticket.id)?.signal;
     const callStartedAt = Date.now();
-    let content: string;
+    let content = "";
     let durationMs: number;
     this.logActivity(workspaceId, ticket.id, step, `Drafting ${step} with ${model.name}...`);
     try {
-      const result = await this.llm.chat(model, [...threadMessages, ...messages], ws.path, signal);
-      content = result.content;
-      durationMs = result.durationMs;
+      const stream = await this.llm.chatStreamEvents(model, [...threadMessages, ...messages], ws.path, signal);
+      let reasoning = "";
+      let flushedLength = 0;
+      let lastThought = Date.now();
+      for await (const ev of stream) {
+        if (signal?.aborted) break;
+        if (ev.type === "content") {
+          content += ev.text;
+        } else {
+          reasoning += ev.text;
+          const now = Date.now();
+          if (now - lastThought > 1500) {
+            this.logActivity(workspaceId, ticket.id, step, reasoning.slice(-400), "thought");
+            lastThought = now;
+            flushedLength = reasoning.length;
+          }
+        }
+      }
+      if (reasoning.length > flushedLength) {
+        this.logActivity(workspaceId, ticket.id, step, reasoning.slice(-400), "thought");
+      }
+      if (signal?.aborted) {
+        throw new StopError();
+      }
+      durationMs = Date.now() - callStartedAt;
     } catch (e) {
       durationMs = Date.now() - callStartedAt;
       await this.recordStepRun(workspaceId, ticket.id, step, model.id, callStartedAt, durationMs, "error");
@@ -1347,12 +1492,12 @@ export class WorkflowEngine {
     await this.recordStepRun(workspaceId, ticket.id, step, model.id, callStartedAt, durationMs, "done");
     content = this.stripPreamble(content);
 
-    const question = parseQuestion(content);
-    if (question) {
-      const allowCoordinator = questionRound < 2 && stepDef.hitl?.onQuestion === "coordinator";
-      const outcome = await this.handleQuestion(workspaceId, ticket, stepDef, question, messages, model, signal, allowCoordinator);
+    const questions = parseQuestions(content);
+    if (questions.length > 0) {
+      const mode = stepDef.hitl?.onQuestion ?? "pause";
+      const outcome = await this.handleQuestions(workspaceId, ticket, stepDef, questions, messages, model, signal, mode, questionRound < 2);
       if (outcome === "answered") {
-        // Coordinator answered — regenerate with the Q&A in the thread
+        // Coordinator/auto answered — regenerate with the Q&A in the thread
         return this.generateMarkdownArtifact(workspaceId, ticket, stepDef, writer, questionRound + 1);
       }
       return { success: false, content: "" };
@@ -1362,7 +1507,7 @@ export class WorkflowEngine {
 
     await appendThreadMessages(ws.path, ticket.id, [
       ...messages.map((m) => ({ ...m, modelId: model.id, step })),
-      { role: "assistant", content, modelId: model.id, step },
+      { role: "assistant", content, modelId: model.id, step, kind: "artifact" as const },
     ]);
 
     const sequence = this.getStepDefs(workspaceId, ticket).map((s) => s.id);
@@ -1458,7 +1603,7 @@ export class WorkflowEngine {
       stepDef.prompt?.trim() ||
       configured?.trim() ||
       defaultPrompts[step] ||
-      `You are a senior software architect. Write the "${step}" document in markdown with ATX headings. Do not include preamble; output only the markdown. If anything is unclear and you need to ask a clarifying question first, respond with ONLY the text "QUESTION: <your question here>".`;
+      `You are a senior software architect. Write the "${step}" document in markdown with ATX headings. Do not include preamble; output only the markdown. If anything is unclear and you need to ask a clarifying question first, respond with ONLY lines of the form "QUESTION: <question>" (one question per line, ask as many as needed).`;
     return [
       { role: "system", content: systemContent },
       { role: "user", content: `${ticketLine}${context}\n\nWrite the ${step}.` },
@@ -1600,7 +1745,13 @@ export class WorkflowEngine {
 
       const defs = this.getStepDefs(workspaceId, ticket);
       const implDef = defs.find((s) => resolveStepType(s) === "implement") ?? { id: "implement" };
-      const model = await this.resolveStepModel(workspaceId, ticket.projectId, implDef);
+      let model: ModelConfig | undefined;
+      if (task.model) {
+        model = this.llm.getModelById(task.model);
+      }
+      if (!model) {
+        model = await this.resolveStepModel(workspaceId, ticket.projectId, implDef, ticket.id);
+      }
       if (!model) throw new Error("No model configured for implement step");
 
       const context = await this.buildContext(workspaceId, ticket, implDef);
@@ -1613,29 +1764,48 @@ export class WorkflowEngine {
       let content = "";
       let durationMs: number;
       try {
-        const stream = await this.llm.chatStream(model, allMessages, ws.path, signal);
+        const stream = await this.llm.chatStreamEvents(model, allMessages, ws.path, signal);
         let buffer = "";
+        let reasoning = "";
+        let flushedLength = 0;
         let lastBroadcast = Date.now();
         let lastThought = Date.now();
-        for await (const chunk of stream) {
+        for await (const ev of stream) {
           if (signal?.aborted) break;
-          buffer += chunk;
-          content += chunk;
-          const now = Date.now();
-          if (now - lastBroadcast > 300) {
-            this.broadcast("task:updated", {
-              workspaceId,
-              ticketId: ticket.id,
-              taskId,
-              status: "processing",
-              thoughts: buffer,
-            });
-            lastBroadcast = now;
+          if (ev.type === "content") {
+            buffer += ev.text;
+            content += ev.text;
+            const now = Date.now();
+            if (now - lastBroadcast > 300) {
+              this.broadcast("task:updated", {
+                workspaceId,
+                ticketId: ticket.id,
+                taskId,
+                status: "processing",
+                // Live panel shows reasoning when available, else content tail
+                thoughts: reasoning || buffer.slice(-400),
+              });
+              lastBroadcast = now;
+            }
+          } else {
+            reasoning += ev.text;
+            const now = Date.now();
+            if (now - lastThought > 1500) {
+              this.logActivity(workspaceId, ticket.id, "implement", reasoning.slice(-400), "thought");
+              this.broadcast("task:updated", {
+                workspaceId,
+                ticketId: ticket.id,
+                taskId,
+                status: "processing",
+                thoughts: reasoning,
+              });
+              lastThought = now;
+              flushedLength = reasoning.length;
+            }
           }
-          if (now - lastThought > 3000) {
-            this.logActivity(workspaceId, ticket.id, "implement", buffer.slice(-400), "thought");
-            lastThought = now;
-          }
+        }
+        if (reasoning.length > flushedLength) {
+          this.logActivity(workspaceId, ticket.id, "implement", reasoning.slice(-400), "thought");
         }
         if (signal?.aborted) {
           throw new StopError();

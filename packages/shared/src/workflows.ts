@@ -9,7 +9,7 @@ export const workflowConcernSchema = z.object({
 });
 
 export const workflowHitlSchema = z.object({
-  onQuestion: z.enum(["pause", "coordinator"]).default("pause"),
+  onQuestion: z.enum(["pause", "coordinator", "never"]).default("pause"),
   steering: z.enum(["checkpoint", "immediate"]).default("checkpoint"),
 });
 

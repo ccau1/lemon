@@ -7,6 +7,18 @@ import type { WorkspaceRegistry } from "../config/workspace-registry.js";
 import type { LlmService } from "./llm.js";
 import type { ModelRegistry } from "../config/model-registry.js";
 import type { ActionTriggerService } from "./action-trigger.js";
+import type { ActionMessage, StepAction } from "@lemon/shared";
+
+// Config layer normalizes actions to typed StepAction[]; until the typed
+// dispatcher lands, extract llm messages so the existing path keeps working.
+function toLlmMessages(value: ActionMessage[] | StepAction[]): ActionMessage[] {
+  if (value.length > 0 && "type" in value[0]) {
+    return (value as StepAction[]).flatMap((a) =>
+      a.type === "llm" ? a.messages : []
+    );
+  }
+  return value as ActionMessage[];
+}
 
 export class ActionRunQueue {
   private queues = new Map<string, PQueue>();
@@ -39,9 +51,10 @@ export class ActionRunQueue {
     db: DB,
     workspaceId: string,
     runId: string,
-    messages: any[],
+    rawMessages: any[],
     modelId?: string
   ): void {
+    const messages = toLlmMessages(rawMessages);
     const queue = this.getQueue(workspaceId);
     queue.add(async () => {
       await db

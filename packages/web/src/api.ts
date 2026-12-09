@@ -40,6 +40,9 @@ export const api = {
     fetchJson(`/api/workspaces/${workspaceId}/cleanup-tickets`, { method: "POST", body: JSON.stringify({}) }),
   cleanupAllTickets: () =>
     fetchJson(`/api/tickets/cleanup`, { method: "POST", body: JSON.stringify({}) }),
+  openWorkspaceInIde: (workspaceId: string) =>
+    fetchJson(`/api/workspaces/${workspaceId}/open-in-ide`, { method: "POST", body: JSON.stringify({}) }) as Promise<{ success: boolean; ide: string }>,
+  getIdes: () => fetchJson("/api/ides") as Promise<{ ides: Array<{ id: string; name: string }> }>,
 
   getProjects: (workspaceId: string) =>
     fetchJson(`/api/projects?workspaceId=${encodeURIComponent(workspaceId)}`),
@@ -69,8 +72,13 @@ export const api = {
     }),
   getWorkflows: (workspaceId: string) =>
     fetchJson(`/api/workflows?workspaceId=${encodeURIComponent(workspaceId)}`),
-  updateTicket: (workspaceId: string, ticketId: string, body: { title?: string; description?: string; autoApprove?: Partial<Record<string, boolean>>; triggers?: Record<string, string[]> }) =>
+  updateTicket: (workspaceId: string, ticketId: string, body: { title?: string; description?: string; autoApprove?: Partial<Record<string, boolean>>; triggers?: Record<string, string[]>; models?: Record<string, string> }) =>
     fetchJson(`/api/tickets/${ticketId}?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  updateTask: (workspaceId: string, ticketId: string, taskId: string, body: { title?: string; description?: string; done?: boolean; comment?: string; status?: string; model?: string | null }) =>
+    fetchJson(`/api/tickets/${ticketId}/tasks/${taskId}?workspaceId=${encodeURIComponent(workspaceId)}`, {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
@@ -84,6 +92,11 @@ export const api = {
     fetchJson(`/api/tickets/${ticketId}/answer?workspaceId=${encodeURIComponent(workspaceId)}`, {
       method: "POST",
       body: JSON.stringify({ answer }),
+    }),
+  answerTicketQuestions: (workspaceId: string, ticketId: string, answers: Array<{ question: string; answer: string }>) =>
+    fetchJson(`/api/tickets/${ticketId}/answers?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      method: "POST",
+      body: JSON.stringify({ answers }),
     }),
   steerTicket: (workspaceId: string, ticketId: string, message: string) =>
     fetchJson(`/api/tickets/${ticketId}/steer?workspaceId=${encodeURIComponent(workspaceId)}`, {

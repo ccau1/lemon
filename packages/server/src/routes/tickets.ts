@@ -82,7 +82,16 @@ async function enrichTicket(
       }
     }
   }
-  return { ...t, workspaceId, workspaceName, projectName, columnStep, effectiveStep, autoApprove: conf.autoApprove ?? {}, effectiveAutoApprove, errorMessage: ticketState.errorMessage, errorStep: ticketState.errorStep, hasFiles, errors };
+  const inheritedModels: Record<string, string> = {};
+  const stepsList = ["spec", "plan", "tasks", "implement", "done"];
+  const projectOverrides = (resolved.stepModelOverrides as Record<string, Record<string, string | undefined>> | undefined)?.[t.projectId];
+  const defaultModelsMap = resolved.defaultModels as Record<string, string | undefined> | undefined;
+  for (const s of stepsList) {
+    const projectOverride = projectOverrides?.[s];
+    const defaultModel = defaultModelsMap?.[s];
+    inheritedModels[s] = projectOverride || defaultModel || "";
+  }
+  return { ...t, workspaceId, workspaceName, projectName, columnStep, effectiveStep, autoApprove: conf.autoApprove ?? {}, models: conf.models ?? {}, inheritedModels, effectiveAutoApprove, errorMessage: ticketState.errorMessage, errorStep: ticketState.errorStep, hasFiles, errors };
 }
 
 export async function ticketRoutes(
@@ -205,7 +214,8 @@ export async function ticketRoutes(
       plan: plan ? { content: plan, outdated: outdatedSteps.includes("plan") } : null,
       tasks: taskList ? taskList.map((t) => ({ ...t, outdated: outdatedSteps.includes("tasks") })) : [],
       implementation: implementation ? { content: implementation, outdated: outdatedSteps.includes("implement") } : null,
-      pendingQuestion: ticketState.pendingQuestion ?? null,
+      pendingQuestion: ticketState.pendingQuestions?.[0] ?? ticketState.pendingQuestion ?? null,
+      pendingQuestions: ticketState.pendingQuestions ?? (ticketState.pendingQuestion ? [ticketState.pendingQuestion] : []),
       _debugOutdatedSteps: outdatedSteps,
     };
   });

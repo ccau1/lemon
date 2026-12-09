@@ -4,9 +4,11 @@ import fs from "fs";
 import path from "path";
 import { eq } from "drizzle-orm";
 import type { WorkspaceRegistry } from "../config/workspace-registry.js";
+import type { ConfigManager } from "../config/settings.js";
 import type { DB } from "../db/index.js";
 import { tickets, actionRuns } from "../db/schema.js";
 import { hasTicketArtifacts } from "../services/file-sync.js";
+import { detectInstalledIdes, resolveIde, openInIde } from "../services/ide.js";
 
 const createSchema = z.object({
   name: z.string().min(1),
@@ -19,8 +21,26 @@ function projectsPath(dataDir: string, workspaceId: string): string {
 
 export async function workspaceRoutes(
   fastify: FastifyInstance,
-  { registry, dataDir, getDb }: { registry: WorkspaceRegistry; dataDir: string; getDb: (workspaceId: string) => DB }
+  { registry, dataDir, getDb, manager }: { registry: WorkspaceRegistry; dataDir: string; getDb: (workspaceId: string) => DB; manager: ConfigManager }
 ) {
+  fastify.get("/ides", async () => {
+    return { ides: detectInstalledIdes() };
+  });
+
+  fastify.post("/workspaces/:id/open-in-ide", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const ws = registry.get(id);
+    if (!ws) return reply.status(404).send({ error: "Workspace not found" });
+    const ide = resolveIde(ws.path, manager.resolve(id).ide);
+    if (!ide) return reply.status(400).send({ error: "No IDE detected on this machine" });
+    try {
+      openInIde(ws.path, ide);
+      return { success: true, ide: ide.name };
+    } catch (e: any) {
+      return reply.status(400).send({ error: e.message });
+    }
+  });
+
   fastify.get("/workspaces", async () => {
     return registry.list();
   });

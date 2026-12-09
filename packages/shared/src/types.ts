@@ -11,6 +11,7 @@ export interface Workspace {
   id: string;
   name: string;
   path: string;
+  repoPath?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -41,6 +42,11 @@ export interface Ticket {
   errorMessage?: string;
   archivedAt?: string;
   autoApprove?: Partial<Record<WorkflowStep, boolean>>;
+  models?: Partial<Record<string, string>>;
+  inheritedModels?: Partial<Record<string, string>>;
+  branch?: string;
+  prUrl?: string;
+  clonePath?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -73,6 +79,7 @@ export interface TaskItem {
   status?: "pending" | "queued" | "processing" | "done" | "cancelled" | "error";
   errorMessage?: string;
   result?: string;
+  model?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -87,6 +94,7 @@ export interface Implementation {
 }
 
 import type { ProviderId } from "./providers/index.js";
+import type { StepAction, TriggerStage } from "./schemas/actions.js";
 
 export interface ModelConfig {
   id: string;
@@ -114,7 +122,7 @@ export interface SectionChatRequest {
 }
 
 export interface Settings {
-  actions: Record<string, ActionMessage[]>;
+  actions: Record<string, ActionMessage[] | StepAction[]>;
   autoApprove: Record<WorkflowStep, boolean>;
   defaultModels: Partial<Record<WorkflowStep, string>>;
   prompts: Partial<Record<WorkflowStep, string>>;
@@ -122,6 +130,18 @@ export interface Settings {
   contextGlobs: string[] | Record<string, string[]>;
   theme: string;
   stepModelOverrides: Record<string, Partial<Record<WorkflowStep, string>>>;
-  triggers: Record<string, string[]>;
+  triggers: Record<string, TriggerStage>;
   externalUrl?: string;
+  repoPath?: string;
+  clonePerTicket: boolean;
+  cloneDir?: string;
+  baseBranch: string;
+  remote: string;
+  isolationMode: "clone" | "worktree";
+  shallowClone: boolean;
+  cloneCacheDir?: string;
+  maxConcurrentClones: number;
+  cloneRetentionDays: number;
+  autoCleanClone: boolean;
+  ide?: string;
 }

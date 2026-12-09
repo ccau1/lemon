@@ -143,3 +143,30 @@ body {
 .scrollbar-hide::-webkit-scrollbar {
   display: none;
 }
+
+/* Persistent, non-fading visible scrollbars on all browsers & macOS */
+.scrollbar-always-visible {
+  scrollbar-width: thin;
+  scrollbar-color: #f87171 #fee2e2;
+}
+
+.scrollbar-always-visible::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+  display: block !important;
+  -webkit-appearance: none;
+}
+
+.scrollbar-always-visible::-webkit-scrollbar-track {
+  background: #fee2e2;
+  border-radius: 4px;
+}
+
+.scrollbar-always-visible::-webkit-scrollbar-thumb {
+  background: #f87171;
+  border-radius: 4px;
+}
+
+.scrollbar-always-visible::-webkit-scrollbar-thumb:hover {
+  background: #ef4444;
+}

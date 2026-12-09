@@ -40,8 +40,17 @@ export const integrationEvents = [
   "ticketQueued",
   "ticketRunning",
   "ticketAwaitingReview",
+  "ticketQuestion",
+  "ticketVerifyIncomplete",
   "ticketError",
   "ticketBatchStarted",
+  "ticket:moved_back",
+  "ticket:pr_created",
+
+  // Action lifecycle
+  "action:started",
+  "action:completed",
+  "action:failed",
 
   // Task lifecycle
   "taskPreRun",
@@ -51,6 +60,23 @@ export const integrationEvents = [
 ] as const;
 
 export type IntegrationEventName = (typeof integrationEvents)[number];
+
+export interface ActionEventPayload {
+  workspaceId: string;
+  ticketId: string;
+  actionName: string;
+  actionType: string;
+  stage: string;
+  error?: string;
+}
+
+export interface TicketMovedBackPayload {
+  workspaceId: string;
+  ticketId: string;
+  fromStep: string;
+  toStep: string;
+  prompt: string;
+}
 
 export interface IntegrationEventPayload {
   workspaceId: string;

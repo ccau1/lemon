@@ -20,6 +20,7 @@ import { EventDispatcher } from "./services/event-dispatcher.js";
 import { ActionTriggerService } from "./services/action-trigger.js";
 import { DEFAULT_SERVER_PORT, type WorkflowStep } from "@lemon/shared";
 import { migrateArtifactsToFiles } from "./db/migrate-to-files.js";
+import { migrateAllTicketConfDirs } from "./services/file-sync.js";
 
 import { workspaceRoutes } from "./routes/workspaces.js";
 import { projectRoutes } from "./routes/projects.js";
@@ -87,6 +88,14 @@ async function buildAndListenApp(options: ServerOptions, port: number) {
 
   // One-time migration: move artifact data from old DB tables to ticket folders
   await migrateArtifactsToFiles(options.dataDir, workspaceRegistry, configManager);
+  // Sweep: move ticket side-band files (thread/activity/state/conf) into .conf/ dirs
+  for (const ws of workspaceRegistry.list()) {
+    try {
+      migrateAllTicketConfDirs(ws.path);
+    } catch {
+      // best-effort sweep; individual tickets also migrate on access
+    }
+  }
 
   const getDb = (workspaceId: string) =>
     getWorkspaceDb(options.dataDir, workspaceId);
@@ -125,7 +134,7 @@ async function buildAndListenApp(options: ServerOptions, port: number) {
   await workflowEngine.recover(workspaceRegistry);
 
   // Register routes
-  await workspaceRoutes(app, { registry: workspaceRegistry, dataDir: options.dataDir, getDb });
+  await workspaceRoutes(app, { registry: workspaceRegistry, dataDir: options.dataDir, getDb, manager: configManager });
   await projectRoutes(app, { dataDir: options.dataDir, registry: workspaceRegistry });
   await ticketRoutes(app, { getDb, registry: workspaceRegistry, engine: workflowEngine, dispatcher: eventDispatcher, dataDir: options.dataDir, manager: configManager });
   await modelRoutes(app, { registry: modelRegistry, llm: llmService });

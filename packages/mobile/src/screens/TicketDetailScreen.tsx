@@ -23,6 +23,7 @@ import TicketStepPills, { type DetailStep } from "../components/TicketStepPills"
 import StepStatusIcon, { TaskProgressIcon } from "../components/StepStatusIcon";
 import TicketActionPills from "../components/TicketActionPills";
 import CommentModal from "../components/CommentModal";
+import ClarificationModal from "../components/ClarificationModal";
 
 type TicketDetailRoute = RouteProp<RootStackParamList, "TicketDetail">;
 
@@ -58,7 +59,7 @@ export default function TicketDetailScreen() {
   const [activeStep, setActiveStep] = useState<DetailStep>("general");
   const [actionLoading, setActionLoading] = useState(false);
   const [commentOpen, setCommentOpen] = useState(false);
-  const [answerText, setAnswerText] = useState("");
+  const [clarifyOpen, setClarifyOpen] = useState(false);
   const [steerText, setSteerText] = useState("");
   const [pendingStep, setPendingStep] = useState<WorkflowStep | null>(null);
   const [expandedTasks, setExpandedTasks] = useState<Set<string>>(new Set());
@@ -275,15 +276,14 @@ export default function TicketDetailScreen() {
     }
   };
 
-  const handleAnswer = async () => {
-    if (!answerText.trim()) return;
+  const handleAnswerBatch = async (answers: Array<{ question: string; answer: string }>) => {
     setActionLoading(true);
     try {
-      await withClient((c) => c.answerTicketQuestion(workspaceId, ticketId, answerText.trim()));
-      setAnswerText("");
+      await withClient((c) => c.answerTicketQuestions(workspaceId, ticketId, answers));
+      setClarifyOpen(false);
       await load();
     } catch (e: any) {
-      Alert.alert("Error", e.message || "Failed to send answer.");
+      Alert.alert("Error", e.message || "Failed to send answers.");
     } finally {
       setActionLoading(false);
     }
@@ -372,25 +372,17 @@ export default function TicketDetailScreen() {
               </View>
             )}
 
-            {details?.pendingQuestion && (
+            {Array.isArray(details?.pendingQuestions) && details.pendingQuestions.length > 0 && (
               <View style={[styles.card, { backgroundColor: "#fffbeb", borderColor: "#f59e0b" }]}>
                 <Text style={{ fontSize: 11, fontWeight: "700", color: "#b45309", textTransform: "uppercase", marginBottom: 6 }}>
-                  Question from agent ({details.pendingQuestion.from})
+                  {details.pendingQuestions.length === 1
+                    ? "Question from agent"
+                    : `${details.pendingQuestions.length} questions need your input`}
                 </Text>
-                <Text style={{ fontSize: 13, color: "#1f2937", marginBottom: 10, lineHeight: 19 }}>
-                  {details.pendingQuestion.question}
+                <Text style={{ fontSize: 13, color: "#1f2937", marginBottom: 10, lineHeight: 19 }} numberOfLines={2}>
+                  {details.pendingQuestions[0].question}
                 </Text>
-                <TextInput
-                  style={styles.input}
-                  placeholder="Your answer..."
-                  value={answerText}
-                  onChangeText={setAnswerText}
-                  editable={!actionLoading}
-                  onSubmitEditing={handleAnswer}
-                />
-                <View style={{ marginTop: 8 }}>
-                  <Button title="Send Answer" onPress={handleAnswer} disabled={actionLoading || !answerText.trim()} />
-                </View>
+                <Button title="Need Clarification" onPress={() => setClarifyOpen(true)} disabled={actionLoading} />
               </View>
             )}
 
@@ -638,6 +630,13 @@ export default function TicketDetailScreen() {
         onSend={handleComment}
         stepLabel={activeStep === "general" ? "General" : activeStep}
         disabled={actionLoading}
+      />
+      <ClarificationModal
+        visible={clarifyOpen}
+        questions={Array.isArray(details?.pendingQuestions) ? details.pendingQuestions : []}
+        submitting={actionLoading}
+        onSubmit={handleAnswerBatch}
+        onClose={() => setClarifyOpen(false)}
       />
     </View>
   );

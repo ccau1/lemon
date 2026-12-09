@@ -11,6 +11,7 @@ import { TasksPanel } from './ticket/TasksPanel.tsx'
 import { ChatPanel } from './ticket/ChatPanel.tsx'
 import { markdownWrapClasses, MarkdownSection } from './ticket/MarkdownSection.tsx'
 import { ErrorIndicator } from './ticket/ErrorIndicator.tsx'
+import { ErrorBanner } from './ticket/ErrorBanner.tsx'
 
 const viewTabs: Array<WorkflowStep | 'workflow'> = ['spec', 'plan', 'tasks']
 
@@ -29,6 +30,9 @@ export interface TicketViewProps {
   chatTurns: Array<{ user: string; assistant?: string; status: 'fetching' | 'responded' | 'failed'; error?: string }>
   activity?: Array<any>
   pendingTurn?: { user: string; status: 'fetching' | 'failed'; error?: string } | null
+  pendingSuggestion?: string | null
+  onApplySuggestion?: () => void
+  onDismissSuggestion?: () => void
   onSetTab: (step: WorkflowStep | 'workflow') => void
   onDismissError?: () => void
   expandedTab: WorkflowStep | null
@@ -55,6 +59,10 @@ export interface TicketViewProps {
   workspaceId?: string
   workspaceName?: string
   onOpenWorkspace?: () => void
+  onOpenPathInIde?: () => void
+  models?: Array<any>
+  onUpdateStepModel?: (step: string, modelId: string | null) => void
+  onUpdateTaskModel?: (taskId: string, modelId: string | null) => void
 }
 
 export default function TicketView({
@@ -72,6 +80,9 @@ export default function TicketView({
   chatTurns,
   activity,
   pendingTurn,
+  pendingSuggestion,
+  onApplySuggestion,
+  onDismissSuggestion,
   onSetTab,
   onDismissError,
   expandedTab,
@@ -98,6 +109,10 @@ export default function TicketView({
   workspaceId,
   workspaceName,
   onOpenWorkspace,
+  onOpenPathInIde,
+  models,
+  onUpdateStepModel,
+  onUpdateTaskModel,
 }: TicketViewProps) {
   const isArchived = !!ticket.archivedAt
   const isLocked = ticket.step === 'implement' || ticket.step === 'done'
@@ -248,7 +263,18 @@ export default function TicketView({
                 </Link>
               )}
               {workspacePath && (
-                <span className="text-gray-400 ml-1" title={workspacePath}>({workspacePath})</span>
+                onOpenPathInIde ? (
+                  <button
+                    type="button"
+                    onClick={onOpenPathInIde}
+                    className="text-gray-400 ml-1 hover:text-indigo-600 hover:underline"
+                    title={`Open ${workspacePath} in IDE`}
+                  >
+                    ({workspacePath})
+                  </button>
+                ) : (
+                  <span className="text-gray-400 ml-1" title={workspacePath}>({workspacePath})</span>
+                )
               )}
             </div>
           )}
@@ -266,68 +292,67 @@ export default function TicketView({
         </div>
       </div>
 
-      {errorMessage && (
-        <div className="relative mb-4 text-sm text-red-600 bg-red-50 border border-red-200 rounded p-2">
-          {onDismissError && (
-            <button
-              className="absolute top-2 right-2 text-red-600 hover:text-red-800 hover:bg-red-100 font-medium text-lg leading-none p-1 rounded z-10"
-              onClick={onDismissError}
-              aria-label="Dismiss error"
-            >
-              ×
-            </button>
-          )}
-          <pre className="whitespace-pre-wrap font-sans max-h-20 overflow-y-auto pr-6">{errorMessage}</pre>
-        </div>
-      )}
+      <ErrorBanner
+        errors={dismissedErrors ? [] : ticket.errors}
+        errorMessage={dismissedErrors ? null : errorMessage}
+        onDismiss={() => {
+          setDismissedErrors(true)
+          onDismissError?.()
+        }}
+      />
 
-      {ticket.errors && ticket.errors.length > 0 && !dismissedErrors && (
-        <div className="mb-4 bg-red-50 border border-red-200 rounded overflow-hidden">
-          <div className="flex items-center justify-between px-3 pt-3 pb-0">
-            <div className="text-xs font-semibold text-red-700 uppercase tracking-wide">Errors</div>
+      <div className="flex items-center justify-between border-b border-gray-200 mb-4">
+        <div className="flex">
+          {viewTabs.map((step) => (
             <button
-              className="text-red-600 hover:text-red-800 hover:bg-red-100 font-medium text-lg leading-none p-1 -mr-1 -mt-1 rounded"
-              onClick={() => setDismissedErrors(true)}
-              aria-label="Dismiss errors"
+              key={step}
+              onClick={() => onSetTab(step)}
+              className={`flex items-center gap-2 px-4 py-2 text-sm font-medium capitalize ${
+                activeTab === step
+                  ? 'border-b-2 border-indigo-600 text-indigo-600'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
             >
-              ×
+              <StatusIcon
+                status={ticket.state}
+                step={step}
+                effectiveStep={effectiveStep}
+                outdated={step === 'plan' ? plan?.outdated : step === 'tasks' ? tasks?.some((t) => t.outdated) : false}
+                isRunning={_isRunning}
+                tasks={step === 'tasks' ? tasks : undefined}
+              />
+              {step}
             </button>
-          </div>
-          <ul className="max-h-28 overflow-y-auto p-3 pt-2 space-y-2">
-            {ticket.errors.map((e: any, i: number) => (
-              <li key={i} className="text-sm text-red-700">
-                <span className="font-medium capitalize">{e.type.replace('_', ' ')}</span>
-                {e.step && <span className="text-red-500 ml-1">({e.step})</span>}
-                {e.taskId && <span className="text-red-500 ml-1">[{e.taskId.slice(0, 8)}]</span>}
-                <span className="block text-red-600">{e.message}</span>
-              </li>
-            ))}
-          </ul>
+          ))}
         </div>
-      )}
 
-      <div className="flex border-b border-gray-200 mb-4">
-        {viewTabs.map((step) => (
-          <button
-            key={step}
-            onClick={() => onSetTab(step)}
-            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium capitalize ${
-              activeTab === step
-                ? 'border-b-2 border-indigo-600 text-indigo-600'
-                : 'text-gray-600 hover:text-gray-900'
-            }`}
-          >
-            <StatusIcon
-              status={ticket.state}
-              step={step}
-              effectiveStep={effectiveStep}
-              outdated={step === 'plan' ? plan?.outdated : step === 'tasks' ? tasks?.some((t) => t.outdated) : false}
-              isRunning={_isRunning}
-              tasks={step === 'tasks' ? tasks : undefined}
-            />
-            {step}
-          </button>
-        ))}
+        {activeTab !== 'workflow' && models && models.length > 0 && (() => {
+          const inheritedModelId = ticket?.inheritedModels?.[activeTab] || models?.[0]?.name || models?.[0]?.id || ''
+          const inheritedModelName = models.find((m: any) => m.id === inheritedModelId || m.name === inheritedModelId)?.name || inheritedModelId || 'default'
+
+          return (
+            <div className="flex items-center gap-1.5 text-xs pb-1 pr-1">
+              <span className="text-gray-400 font-medium">Step Model:</span>
+              <select
+                value={ticket?.models?.[activeTab] ?? ''}
+                onChange={(e) => onUpdateStepModel?.(activeTab, e.target.value || null)}
+                className={`text-xs font-mono rounded px-2 py-1 border transition-colors cursor-pointer ${
+                  ticket?.models?.[activeTab]
+                    ? 'bg-purple-50 text-purple-800 border-purple-300 font-semibold'
+                    : 'bg-white text-gray-700 border-gray-300 hover:border-gray-400'
+                }`}
+                title={`Override model for step '${activeTab}' (inherited: ${inheritedModelName})`}
+              >
+                <option value="">Default (inherited: {inheritedModelName})</option>
+                {models.map((m: any) => (
+                  <option key={m.id} value={m.name || m.id}>
+                    {m.name || m.id} ({m.provider})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )
+        })()}
       </div>
 
       <div className="flex-1 min-h-0 relative">
@@ -355,6 +380,9 @@ export default function TicketView({
                 onCaptureScroll={setSavedScrollRatio}
                 onMarkdownRef={setSpecRef}
                 chatTurns={chatTurns}
+                pendingSuggestion={pendingSuggestion}
+                onApplySuggestion={onApplySuggestion}
+                onDismissSuggestion={onDismissSuggestion}
               />
             )}
             {activeTab === 'plan' && (
@@ -379,27 +407,44 @@ export default function TicketView({
                 onCaptureScroll={setSavedScrollRatio}
                 onMarkdownRef={setPlanRef}
                 chatTurns={chatTurns}
+                pendingSuggestion={pendingSuggestion}
+                onApplySuggestion={onApplySuggestion}
+                onDismissSuggestion={onDismissSuggestion}
               />
             )}
-            {activeTab === 'tasks' && (
-              <TasksPanel
-                tasks={tasks}
-                outdated={tasks?.some((t) => t.outdated)}
-                autoApprove={stepAutoApprove?.tasks}
-                onToggleAutoApprove={(v) => onToggleStepAutoApprove?.('tasks', v)}
-                ticketState={ticket.state}
-                effectiveStep={effectiveStep}
-                columnStep={columnStep}
-                isArchived={isArchived}
-                onApprove={onApprove}
-                onStopImplement={onStopImplement}
-                onStartImplement={onStartImplement}
-                onRetryTask={onRetryTask}
-                onStartTaskEarly={onStartTaskEarly}
-                onRegenerate={onRegenerate}
-                isRunning={_isRunning}
-              />
-            )}
+            {activeTab === 'tasks' && (() => {
+              const stepModelId =
+                ticket?.models?.['implement'] ||
+                ticket?.models?.['tasks'] ||
+                ticket?.inheritedModels?.['implement'] ||
+                ticket?.inheritedModels?.['tasks'] ||
+                models?.[0]?.name ||
+                models?.[0]?.id ||
+                ''
+              const stepModelName = (models || []).find((m: any) => m.id === stepModelId || m.name === stepModelId)?.name || stepModelId || 'default'
+              return (
+                <TasksPanel
+                  tasks={tasks}
+                  models={models}
+                  stepModelName={stepModelName}
+                  onUpdateTaskModel={onUpdateTaskModel}
+                  outdated={tasks?.some((t) => t.outdated)}
+                  autoApprove={stepAutoApprove?.tasks}
+                  onToggleAutoApprove={(v) => onToggleStepAutoApprove?.('tasks', v)}
+                  ticketState={ticket.state}
+                  effectiveStep={effectiveStep}
+                  columnStep={columnStep}
+                  isArchived={isArchived}
+                  onApprove={onApprove}
+                  onStopImplement={onStopImplement}
+                  onStartImplement={onStartImplement}
+                  onRetryTask={onRetryTask}
+                  onStartTaskEarly={onStartTaskEarly}
+                  onRegenerate={onRegenerate}
+                  isRunning={_isRunning}
+                />
+              )
+            })()}
             {activeTab === 'workflow' && (
               <div className="bg-white p-4 rounded space-y-6">
                 <div>
@@ -488,8 +533,6 @@ export default function TicketView({
             <ChatPanel
               activity={activity || []}
               pendingTurn={pendingTurn}
-              onSendChat={onSendChat}
-              isChatPending={isChatPending}
               ticketState={ticket.state}
             />
           </div>
@@ -590,7 +633,9 @@ export default function TicketView({
                         .trim()
                       const hasExpandedContent = expandedTab === 'spec' ? spec?.content : expandedTab === 'plan' ? plan?.content : false
                       if (!hasExpandedContent && expandedQuestion) return "Answer the AI's question..."
-                      return `Comment on how to revise this ${expandedTab}...`
+                      if (ticket.state === 'awaiting_input') return "Answer the AI's question..."
+                      if (ticket.state === 'running' || ticket.state === 'queued') return 'Steer the team while it works...'
+                      return 'Ask a question or describe a change...'
                     })()}
                     value={expandedComment}
                     disabled={isChatPending || ticket.status === 'done'}

@@ -8,6 +8,7 @@ export type ActivityMessage = {
   content: string
   step?: string
   modelId?: string
+  kind?: 'artifact' | 'revision' | 'chat'
   createdAt?: string
 }
 
@@ -25,8 +26,74 @@ export type FeedItem =
 
 type PendingTurn = { user: string; status: 'fetching' | 'failed'; error?: string }
 
-function agentLabel(step?: string): string {
-  if (!step) return 'assistant'
+function ExpandButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      className="absolute bottom-1 right-1 p-1 rounded text-gray-400 hover:text-gray-600 hover:bg-gray-200"
+      onClick={onClick}
+      aria-label="Expand"
+      title="Open in larger view"
+    >
+      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+        <path strokeLinecap="round" strokeLinejoin="round" d="M8 3H5a2 2 0 00-2 2v3m18 0V5a2 2 0 00-2-2h-3m0 18h3a2 2 0 002-2v-3M3 16v3a2 2 0 002 2h3" />
+      </svg>
+    </button>
+  )
+}
+
+function SuggestionBlock({ text }: { text: string }) {
+  return (
+    <div className="mt-2 border border-green-300 bg-green-50 rounded p-2">
+      <div className="text-xs font-semibold uppercase text-green-700 mb-1">Suggested change</div>
+      <div className="text-sm text-gray-800 whitespace-pre-wrap">{text}</div>
+    </div>
+  )
+}
+
+function MessageModal({
+  label,
+  isUser,
+  content,
+  suggestion,
+  onClose,
+}: {
+  label: string
+  isUser: boolean
+  content: string
+  suggestion?: string
+  onClose: () => void
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ backgroundColor: 'rgba(0,0,0,0.4)' }}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose() }}
+    >
+      <div className="bg-white rounded-lg shadow-xl w-full max-w-4xl max-h-[85vh] flex flex-col overflow-hidden relative p-5">
+        <button
+          className="absolute top-3 right-3 p-1 rounded hover:bg-gray-100 text-gray-500"
+          onClick={onClose}
+          aria-label="Close"
+        >
+          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+        <div className="text-xs font-bold uppercase mb-2 text-gray-500">{label}</div>
+        <div className="flex-1 overflow-y-auto min-h-0">
+          {isUser ? (
+            <div className="whitespace-pre-wrap break-words text-sm">{content}</div>
+          ) : (
+            <MarkdownSections content={content} className={mdClasses} />
+          )}
+          {suggestion && <SuggestionBlock text={suggestion} />}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function agentLabel(step?: string): string {  if (!step) return 'assistant'
   const parts = step.split(':')
   if (parts.length === 1) return step
   if (parts[1] === 'verify') return `${parts[2]} review`
@@ -44,8 +111,26 @@ function parseVerdict(content: string): { pass: boolean; issues?: Array<{ sectio
   return null
 }
 
+/**
+ * Long user messages in the thread usually contain engine-injected context
+ * (ticket, spec, plan, prompts) with the human-typed part at the end.
+ * Split so the bubble shows the typed part; the rest is nested-collapsed.
+ */
+function splitUserContent(content: string): { main: string; context?: string } {
+  if (content.length < 300) return { main: content }
+  for (const marker of ['\n\nComment: ', '\n\nUser message: ', '\n\nWrite the ']) {
+    const idx = content.indexOf(marker)
+    if (idx > 0) {
+      return { main: content.slice(idx + marker.length).trim(), context: content.slice(0, idx).trim() }
+    }
+  }
+  return { main: content.slice(0, 200).trim() + '…', context: content }
+}
+
 function MessageRow({ msg, defaultCollapsed }: { msg: ActivityMessage; defaultCollapsed: boolean }) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed)
+  const [contextOpen, setContextOpen] = useState(false)
+  const [modalOpen, setModalOpen] = useState(false)
   const isUser = msg.role === 'user'
   const isSteering = isUser && msg.content.startsWith('STEERING:')
   const isAnswer = isUser && /^ANSWER/.test(msg.content)
@@ -59,6 +144,18 @@ function MessageRow({ msg, defaultCollapsed }: { msg: ActivityMessage; defaultCo
     label = 'you'
     bubbleClass = 'bg-indigo-100'
     labelClass = 'text-gray-500'
+  }
+  // Engine-generated prompts (generation, task, revise instructions) are role=user
+  // in the thread but were not typed by the human — label them as engine prompts.
+  const isEnginePrompt = isUser && !isSteering && !isAnswer && (
+    /^Ticket: /m.test(msg.content) ||
+    /^You are /.test(msg.content) ||
+    /Write the [\w -]+\.?\s*$/m.test(msg.content)
+  )
+  if (isEnginePrompt) {
+    label = `${agentLabel(msg.step)} · prompt`
+    bubbleClass = 'bg-gray-100'
+    labelClass = 'text-gray-400'
   }
   if (isSteering) {
     label = 'you · steering'
@@ -79,6 +176,15 @@ function MessageRow({ msg, defaultCollapsed }: { msg: ActivityMessage; defaultCo
   let display = msg.content
   if (isSteering) display = msg.content.slice('STEERING:'.length).trim()
   if (isQuestion) display = msg.content.slice('QUESTION:'.length).trim()
+  // SUGGESTION block (may span multiple lines) renders styled, not inline
+  let suggestion: string | undefined
+  if (!isUser && !isQuestion) {
+    const m = display.match(/SUGGESTION:\s*([\s\S]+)$/i)
+    if (m) {
+      suggestion = m[1].trim()
+      display = display.slice(0, m.index).trim()
+    }
+  }
 
   if (verdict) {
     return (
@@ -101,18 +207,38 @@ function MessageRow({ msg, defaultCollapsed }: { msg: ActivityMessage; defaultCo
     )
   }
 
-  // Full artifact documents live in the main pane — compact static chip here
-  const looksLikeDoc = !isUser && (msg.content.length > 300 || /^#{1,6}\s/m.test(msg.content))
+  // Full artifact documents live in the main pane — compact chip, expandable on demand
+  const looksLikeDoc = !isUser && (display.length > 300 || /^#{1,6}\s/m.test(display))
   if (looksLikeDoc) {
-    const lines = msg.content.split('\n').length
+    const lines = display.split('\n').length
+    const docLabel = msg.kind === 'revision' ? 'revised document' : msg.kind === 'chat' ? 'response' : 'wrote document'
     return (
       <div className="text-xs px-2 py-1.5 rounded bg-gray-100 text-gray-500">
-        <span className="font-bold uppercase">{agentLabel(msg.step)}</span> · wrote document ({lines} lines)
+        <button
+          className="font-bold uppercase flex items-center gap-1 cursor-pointer"
+          onClick={() => setCollapsed((c) => !c)}
+        >
+          {agentLabel(msg.step)} · {docLabel} ({lines} lines)
+          <span className="normal-case font-normal text-gray-400">{collapsed ? '▸ show' : '▾ hide'}</span>
+        </button>
+        {!collapsed && (
+          <div className="mt-1 border-t border-gray-200 pt-1 relative">
+            <div className="max-h-64 overflow-y-auto pr-5">
+              <MarkdownSections content={display} className={mdClasses} />
+              {suggestion && <SuggestionBlock text={suggestion} />}
+            </div>
+            {display.length > 600 && <ExpandButton onClick={() => setModalOpen(true)} />}
+          </div>
+        )}
+        {modalOpen && (
+          <MessageModal label={agentLabel(msg.step)} isUser={false} content={display} suggestion={suggestion} onClose={() => setModalOpen(false)} />
+        )}
       </div>
     )
   }
 
   const isLong = display.length > 600
+  const { main: userMain, context: userContext } = isUser ? splitUserContent(display) : { main: display, context: undefined }
   return (
     <div className={`text-sm p-2 rounded ${bubbleClass}`}>
       <button
@@ -124,24 +250,57 @@ function MessageRow({ msg, defaultCollapsed }: { msg: ActivityMessage; defaultCo
         {isLong && <span className="normal-case font-normal">{collapsed ? '▸ show' : '▾ hide'}</span>}
       </button>
       {(!collapsed || !isLong) && (
-        isUser
-          ? <div className="whitespace-pre-wrap break-words">{display}</div>
-          : <MarkdownSections content={display} className={mdClasses} />
+        <div className="relative">
+          {isUser ? (
+            <div>
+              <div className="whitespace-pre-wrap break-words">{userMain}</div>
+              {userContext && (
+                <div className="mt-1">
+                  <button
+                    className="text-xs text-indigo-400 hover:text-indigo-600 flex items-center gap-1"
+                    onClick={() => setContextOpen((o) => !o)}
+                  >
+                    {contextOpen ? '▾ hide context' : '▸ added context'}
+                  </button>
+                  {contextOpen && (
+                    <div className="text-xs text-gray-500 whitespace-pre-wrap break-words max-h-32 overflow-y-auto mt-1 border-t border-indigo-100 pt-1">
+                      {userContext}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <MarkdownSections content={display} className={mdClasses} />
+          )}
+          {suggestion && <SuggestionBlock text={suggestion} />}
+          {isLong && <ExpandButton onClick={() => setModalOpen(true)} />}
+        </div>
+      )}
+      {modalOpen && (
+        <MessageModal label={label} isUser={isUser} content={display} suggestion={suggestion} onClose={() => setModalOpen(false)} />
       )}
     </div>
   )
 }
 
 function EventRow({ event }: { event: ActivityEvent }) {
+  const [expanded, setExpanded] = useState(false)
   if (event.kind === 'thought') {
     return (
       <div className="text-xs text-gray-500 italic pl-2 border-l-2 border-indigo-200 py-1">
-        <div className="not-italic font-semibold text-indigo-400 uppercase text-[10px] mb-0.5">
+        <button
+          className="not-italic font-semibold text-indigo-400 uppercase text-[10px] flex items-center gap-1 cursor-pointer"
+          onClick={() => setExpanded((e) => !e)}
+        >
           thinking · {agentLabel(event.step)}
-        </div>
-        <div className="max-h-24 overflow-hidden [&_*]:text-xs [&_*]:text-gray-500 [&_*]:italic [&_pre]:bg-gray-100 [&_pre]:p-1 [&_pre]:rounded">
-          <MarkdownSections content={event.text} />
-        </div>
+          <span className="normal-case font-normal">{expanded ? '▾ hide' : '▸ show'}</span>
+        </button>
+        {expanded && (
+          <div className="mt-0.5 [&_*]:text-xs [&_*]:text-gray-500 [&_*]:italic [&_pre]:bg-gray-100 [&_pre]:p-1 [&_pre]:rounded">
+            <MarkdownSections content={event.text} />
+          </div>
+        )}
       </div>
     )
   }
@@ -158,18 +317,13 @@ function EventRow({ event }: { event: ActivityEvent }) {
 export function ChatPanel({
   activity,
   pendingTurn,
-  onSendChat,
-  isChatPending,
   ticketState,
 }: {
   activity: FeedItem[]
   pendingTurn?: PendingTurn | null
-  onSendChat?: (message: string) => void
-  isChatPending?: boolean
   ticketState?: string
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
-  const [input, setInput] = useState('')
 
   const visible = activity.filter((i) => i.kind === 'event' || i.msg.role !== 'system')
 
@@ -180,14 +334,6 @@ export function ChatPanel({
 
   const isRunning = ticketState === 'running' || ticketState === 'queued'
   const awaitingInput = ticketState === 'awaiting_input'
-  const canSend = !!onSendChat && ticketState !== 'done'
-  const placeholder = isChatPending
-    ? 'Working...'
-    : awaitingInput
-    ? "Answer the AI's question..."
-    : isRunning
-    ? 'Steer the team while it works...'
-    : 'Comment to revise this step...'
 
   return (
     <div className="hidden lg:flex flex-col h-full bg-white rounded overflow-hidden">
@@ -230,25 +376,6 @@ export function ChatPanel({
             </div>
           )}
         </div>
-        {canSend && (
-          <div className="mt-3 shrink-0">
-            <textarea
-              rows={1}
-              className="w-full border border-gray-400 bg-white text-gray-900 placeholder-gray-400 px-3 py-2 rounded text-sm resize-none"
-              placeholder={placeholder}
-              value={input}
-              disabled={isChatPending}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && input.trim() && !isChatPending) {
-                  e.preventDefault()
-                  onSendChat!(input.trim())
-                  setInput('')
-                }
-              }}
-            />
-          </div>
-        )}
       </div>
     </div>
   )

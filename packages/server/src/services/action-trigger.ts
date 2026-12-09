@@ -25,7 +25,11 @@ export class ActionTriggerService {
 
     // Merge triggers from workspace settings and ticket-level conf
     const actionNames = new Set<string>();
-    for (const name of settings.triggers?.[event] ?? []) {
+    const wsStage = settings.triggers?.[event];
+    const wsTriggerNames = Array.isArray(wsStage)
+      ? wsStage
+      : (wsStage?.actions ?? []);
+    for (const name of wsTriggerNames) {
       actionNames.add(name);
     }
     if (ws) {

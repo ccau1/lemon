@@ -30,6 +30,7 @@ import {
   readTicketConf,
   writeTicketConf,
   readActivity,
+  appendActivity,
 } from "../services/file-sync.js";
 
 const chatSchema = z.object({
@@ -70,6 +71,7 @@ const saveSpecSchema = z.object({ content: z.string() });
 const savePlanSchema = z.object({ content: z.string() });
 const saveTasksSchema = z.object({
   tasks: z.array(z.object({
+    id: z.string().optional(),
     title: z.string().optional(),
     description: z.string(),
     done: z.boolean(),
@@ -77,6 +79,7 @@ const saveTasksSchema = z.object({
     status: z.enum(["pending", "queued", "processing", "done", "cancelled", "error"]).optional(),
     errorMessage: z.string().optional(),
     result: z.string().optional(),
+    model: z.string().optional(),
   })),
 });
 const saveImplSchema = z.object({ content: z.string() });
@@ -91,6 +94,25 @@ function nextStep(current: WorkflowStep): WorkflowStep {
 function prevStep(current: WorkflowStep): WorkflowStep {
   const idx = stepOrder.indexOf(current);
   return stepOrder[Math.max(idx - 1, 0)];
+}
+
+async function resolveRouteStepModel(
+  workspacePath: string | undefined,
+  ticketId: string,
+  workspaceId: string,
+  projectId: string,
+  step: string,
+  llm: LlmService
+) {
+  if (workspacePath) {
+    const conf = readTicketConf(workspacePath, ticketId);
+    const ticketModelId = conf.models?.[step];
+    if (ticketModelId) {
+      const m = llm.getModelById(ticketModelId);
+      if (m) return m;
+    }
+  }
+  return llm.resolveModel(workspaceId, projectId, step);
 }
 
 export async function workflowRoutes(
@@ -125,16 +147,18 @@ export async function workflowRoutes(
       workflowId: z.string().nullable().optional(),
       autoApprove: z.record(z.enum(["spec", "plan", "tasks", "implement", "done"]), z.boolean()).optional(),
       triggers: z.record(z.string(), z.array(z.string())).optional(),
+      models: z.record(z.string(), z.string()).optional(),
     }).parse(request.body);
     const db = getDb(workspaceId);
     if (checkArchived(id)) return reply.status(400).send({ error: "Ticket is archived" });
     const ws = workspaceRegistry.get(workspaceId);
-    if (ws && (body.autoApprove !== undefined || body.triggers !== undefined)) {
+    if (ws && (body.autoApprove !== undefined || body.triggers !== undefined || body.models !== undefined)) {
       const conf = readTicketConf(ws.path, id);
       writeTicketConf(ws.path, id, {
         ...conf,
         ...(body.autoApprove !== undefined ? { autoApprove: body.autoApprove } : {}),
         ...(body.triggers !== undefined ? { triggers: body.triggers } : {}),
+        ...(body.models !== undefined ? { models: body.models } : {}),
       });
     }
     const now = new Date().toISOString();
@@ -163,11 +187,11 @@ export async function workflowRoutes(
     if (!ticket) return reply.status(404).send({ error: "Ticket not found" });
     if (checkArchived(id)) return reply.status(400).send({ error: "Ticket is archived" });
 
-    const model = await llm.resolveModel(workspaceId, ticket.projectId, body.step);
-    if (!model) return reply.status(400).send({ error: "No model resolved for step" });
-
     const ws = workspaceRegistry.get(workspaceId);
     if (!ws) return reply.status(404).send({ error: "Workspace not found" });
+
+    const model = await resolveRouteStepModel(ws.path, id, workspaceId, ticket.projectId, body.step, llm);
+    if (!model) return reply.status(400).send({ error: "No model resolved for step" });
 
     const threadMessages = await getThreadMessages(ws.path, id, model.id, body.step);
     let newMessages: ThreadMessage[] = body.messages.map((m) => ({ role: m.role as ThreadMessage["role"], content: m.content }));
@@ -199,10 +223,54 @@ export async function workflowRoutes(
       }
     }
 
+    if (!body.revise && (body.step === "spec" || body.step === "plan")) {
+      const currentContent = body.step === "spec" ? readSpec(ws.path, id) || "" : readPlan(ws.path, id) || "";
+      const askPrompt =
+        `You are a helpful assistant for the "${body.step}" document of a software ticket.\n\n` +
+        `Current document:\n${currentContent || "(not written yet)"}\n\n` +
+        `Answer the user's message concisely. Do NOT rewrite the document. ` +
+        `If your answer implies changes to the document, end your response with a single line:\n` +
+        `SUGGESTION: <concise instruction describing the change>\n` +
+        `Only include SUGGESTION when a change is actually warranted.`;
+      const last = newMessages[newMessages.length - 1];
+      if (last && last.role === "user") {
+        newMessages = [
+          ...newMessages.slice(0, -1),
+          { role: "user", content: `${askPrompt}\n\nUser message: ${last.content}` },
+        ];
+      } else {
+        newMessages = [...newMessages, { role: "user", content: askPrompt }];
+      }
+    }
+
     const allMessages: ThreadMessage[] = [...threadMessages, ...newMessages];
-    const chatResult = await llm.chat(model, allMessages, ws.path);
-    let content = chatResult.content;
-    void chatResult.durationMs;
+    const draftText = body.revise ? `Drafting revision for ${body.step}...` : `Drafting response for ${body.step}...`;
+    appendActivity(ws.path, id, { kind: "action", step: body.step, text: draftText });
+    broadcast("ticket:activity", { workspaceId, ticketId: id, step: body.step, kind: "action", text: draftText });
+
+    let content = "";
+    const stream = await llm.chatStreamEvents(model, allMessages, ws.path);
+    let reasoning = "";
+    let flushedLength = 0;
+    let lastThought = Date.now();
+    for await (const ev of stream) {
+      if (ev.type === "content") {
+        content += ev.text;
+      } else {
+        reasoning += ev.text;
+        const now = Date.now();
+        if (now - lastThought > 1500) {
+          appendActivity(ws.path, id, { kind: "thought", step: body.step, text: reasoning.slice(-400) });
+          broadcast("ticket:activity", { workspaceId, ticketId: id, step: body.step, kind: "thought", text: reasoning.slice(-400) });
+          lastThought = now;
+          flushedLength = reasoning.length;
+        }
+      }
+    }
+    if (reasoning.length > flushedLength) {
+      appendActivity(ws.path, id, { kind: "thought", step: body.step, text: reasoning.slice(-400) });
+      broadcast("ticket:activity", { workspaceId, ticketId: id, step: body.step, kind: "thought", text: reasoning.slice(-400) });
+    }
     content = stripPreamble(content);
 
     const question = parseQuestion(content);
@@ -215,16 +283,19 @@ export async function workflowRoutes(
       return { content: `QUESTION: ${question}`, model: model.name, thread: updatedThread };
     }
 
-    assertValidContent(body.step, content);
+    // Ask-mode answers are prose, not documents — only validate revise output
+    if (body.revise) assertValidContent(body.step, content);
 
     await appendThreadMessages(ws.path, id, [
       ...newMessages.map((m) => ({ ...m, modelId: model.id, step: body.step })),
-      { role: "assistant", content, modelId: model.id, step: body.step },
+      { role: "assistant", content, modelId: model.id, step: body.step, kind: body.revise ? "revision" as const : "chat" as const },
     ]);
 
     if (body.revise && (body.step === "spec" || body.step === "plan")) {
       const now = new Date().toISOString();
       console.log(`[chat] revise=${body.revise} step=${body.step} ticket=${id}`);
+      appendActivity(ws.path, id, { kind: "action", step: body.step, text: `Wrote ${body.step}`, status: "done" });
+      broadcast("ticket:activity", { workspaceId, ticketId: id, step: body.step, kind: "action", text: `Wrote ${body.step}`, status: "done" });
       if (body.step === "spec") {
         writeSpec(ws.path, id, content);
         markDownstreamOutdated(ws.path, id, "spec");
@@ -253,11 +324,11 @@ export async function workflowRoutes(
     if (!ticket) return reply.status(404).send({ error: "Ticket not found" });
     if (checkArchived(id)) return reply.status(400).send({ error: "Ticket is archived" });
 
-    const model = await llm.resolveModel(workspaceId, ticket.projectId, body.step);
-    if (!model) return reply.status(400).send({ error: "No model resolved for step" });
-
     const ws = workspaceRegistry.get(workspaceId);
     if (!ws) return reply.status(404).send({ error: "Workspace not found" });
+
+    const model = await resolveRouteStepModel(ws.path, id, workspaceId, ticket.projectId, body.step, llm);
+    if (!model) return reply.status(400).send({ error: "No model resolved for step" });
 
     const threadMessages = await getThreadMessages(ws.path, id, model.id, body.step);
     const newMessages: ThreadMessage[] = [
@@ -335,11 +406,11 @@ export async function workflowRoutes(
     if (!ticket) return reply.status(404).send({ error: "Ticket not found" });
     if (checkArchived(id)) return reply.status(400).send({ error: "Ticket is archived" });
 
-    const model = await llm.resolveModel(workspaceId, ticket.projectId, "tasks");
-    if (!model) return reply.status(400).send({ error: "No model resolved for step" });
-
     const ws = workspaceRegistry.get(workspaceId);
     if (!ws) return reply.status(404).send({ error: "Workspace not found" });
+
+    const model = await resolveRouteStepModel(ws.path, id, workspaceId, ticket.projectId, "tasks", llm);
+    if (!model) return reply.status(400).send({ error: "No model resolved for step" });
 
     const threadMessages = await getThreadMessages(ws.path, id, model.id, "tasks");
     const newMessages: ThreadMessage[] = [
@@ -411,7 +482,7 @@ export async function workflowRoutes(
       const thread = await getThreadMessages(ws.path, id);
       return { modelId: null, thread };
     }
-    const model = await llm.resolveModel(workspaceId, ticket.projectId, step as WorkflowStep);
+    const model = await resolveRouteStepModel(ws.path, id, workspaceId, ticket.projectId, step, llm);
     if (!model) return reply.status(400).send({ error: "No model resolved for step" });
     const thread = await getThreadMessages(ws.path, id, model.id, step as WorkflowStep);
     return { modelId: model.id, thread };
@@ -470,7 +541,7 @@ export async function workflowRoutes(
         ws.path,
         id,
         body.tasks.map((t) => ({
-          id: crypto.randomUUID(),
+          id: t.id || crypto.randomUUID(),
           title: t.title || t.description,
           description: t.description,
           done: t.done,
@@ -478,6 +549,9 @@ export async function workflowRoutes(
           status: t.status ?? "pending",
           errorMessage: t.errorMessage,
           result: t.result,
+          model: t.model,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
         }))
       );
       markDownstreamOutdated(ws.path, id, "tasks");
@@ -515,6 +589,22 @@ export async function workflowRoutes(
     const ws = workspaceRegistry.get(workspaceId);
     if (!ws) return reply.status(404).send({ error: "Workspace not found" });
     return { activity: readActivity(ws.path, id) };
+  });
+
+  fastify.post("/tickets/:id/answers", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const { workspaceId } = request.query as { workspaceId?: string };
+    if (!workspaceId) return reply.status(400).send({ error: "workspaceId required" });
+    const body = z.object({
+      answers: z.array(z.object({ question: z.string(), answer: z.string() })).min(1),
+    }).parse(request.body);
+    if (checkArchived(id)) return reply.status(400).send({ error: "Ticket is archived" });
+    try {
+      await engine.answerTicketQuestions(workspaceId, id, body.answers);
+    } catch (e: any) {
+      return reply.status(400).send({ error: e.message });
+    }
+    return { success: true };
   });
 
   fastify.post("/tickets/:id/answer", async (request, reply) => {
@@ -766,6 +856,43 @@ export async function workflowRoutes(
     }
     await engine.startTaskEarly(workspaceId, id, taskId);
     return { success: true };
+  });
+
+  fastify.patch("/tickets/:id/tasks/:taskId", async (request, reply) => {
+    const { id, taskId } = request.params as { id: string; taskId: string };
+    const { workspaceId } = request.query as { workspaceId?: string };
+    if (!workspaceId) return reply.status(400).send({ error: "workspaceId required" });
+    if (checkArchived(id)) return reply.status(400).send({ error: "Ticket is archived" });
+    const ws = workspaceRegistry.get(workspaceId);
+    if (!ws) return reply.status(404).send({ error: "Workspace not found" });
+
+    const body = z.object({
+      title: z.string().optional(),
+      description: z.string().optional(),
+      done: z.boolean().optional(),
+      comment: z.string().optional(),
+      status: z.enum(["pending", "queued", "processing", "done", "cancelled", "error"]).optional(),
+      model: z.string().nullable().optional(),
+    }).parse(request.body);
+
+    const taskItems = readTasks(ws.path, id) ?? [];
+    const idx = taskItems.findIndex((t) => t.id === taskId);
+    if (idx === -1) return reply.status(404).send({ error: "Task not found" });
+
+    const current = taskItems[idx];
+    taskItems[idx] = {
+      ...current,
+      ...(body.title !== undefined ? { title: body.title } : {}),
+      ...(body.description !== undefined ? { description: body.description } : {}),
+      ...(body.done !== undefined ? { done: body.done } : {}),
+      ...(body.comment !== undefined ? { comment: body.comment } : {}),
+      ...(body.status !== undefined ? { status: body.status } : {}),
+      ...(body.model !== undefined ? { model: body.model ?? undefined } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    writeTasks(ws.path, id, taskItems);
+    broadcast("task:updated", { workspaceId, ticketId: id, taskId, status: taskItems[idx].status });
+    return { success: true, task: taskItems[idx] };
   });
 
   fastify.post("/tickets/run", async (request, reply) => {

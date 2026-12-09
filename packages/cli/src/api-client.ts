@@ -68,6 +68,18 @@ export class ApiClient {
       `/tickets/${ticketId}/details?workspaceId=${encodeURIComponent(workspaceId)}`
     );
   }
+  updateTicket(workspaceId: string, ticketId: string, body: Record<string, unknown>) {
+    return this.fetch(`/tickets/${ticketId}?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+  }
+  updateTask(workspaceId: string, ticketId: string, taskId: string, body: Record<string, unknown>) {
+    return this.fetch(`/tickets/${ticketId}/tasks/${taskId}?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+  }
 
   getModels() {
     return this.fetch("/models");

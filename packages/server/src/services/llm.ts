@@ -6,6 +6,80 @@ import { getCliHandler } from "@lemon/shared/providers/cli-handlers";
 import { ModelRegistry } from "../config/model-registry.js";
 import { ConfigManager } from "../config/settings.js";
 
+const THINK_OPEN_TAGS = ["<think>", "<thinking>"];
+const THINK_CLOSE_TAGS = ["</think>", "</thinking>"];
+
+/**
+ * Provider-agnostic reasoning extraction: some models (Ollama deepseek-r1,
+ * Qwen, etc.) emit inline <think>...</think> tags inside content instead of
+ * structured reasoning fields. Wraps an event stream and splits those tags
+ * into reasoning events, holding back a small tail to avoid emitting
+ * partial tags across chunk boundaries.
+ */
+async function* withInlineThinking(
+  inner: AsyncIterable<{ type: "content" | "reasoning"; text: string }>
+): AsyncIterable<{ type: "content" | "reasoning"; text: string }> {
+  let buffer = "";
+  let inThink = false;
+  const HOLD = "</thinking>".length;
+
+  function firstTag(tags: string[]): { idx: number; tag: string } | null {
+    let best: { idx: number; tag: string } | null = null;
+    for (const tag of tags) {
+      const idx = buffer.indexOf(tag);
+      if (idx !== -1 && (best === null || idx < best.idx)) best = { idx, tag };
+    }
+    return best;
+  }
+
+  function drain(flush: boolean): Array<{ type: "content" | "reasoning"; text: string }> {
+    const out: Array<{ type: "content" | "reasoning"; text: string }> = [];
+    for (;;) {
+      if (inThink) {
+        const close = firstTag(THINK_CLOSE_TAGS);
+        if (close) {
+          out.push({ type: "reasoning", text: buffer.slice(0, close.idx) });
+          buffer = buffer.slice(close.idx + close.tag.length);
+          inThink = false;
+          continue;
+        }
+        if (flush || buffer.length > HOLD) {
+          const keep = flush ? 0 : HOLD;
+          out.push({ type: "reasoning", text: buffer.slice(0, buffer.length - keep) });
+          buffer = buffer.slice(buffer.length - keep);
+        }
+        break;
+      }
+      const open = firstTag(THINK_OPEN_TAGS);
+      if (open) {
+        if (open.idx > 0) out.push({ type: "content", text: buffer.slice(0, open.idx) });
+        buffer = buffer.slice(open.idx + open.tag.length);
+        inThink = true;
+        continue;
+      }
+      if (flush || buffer.length > HOLD) {
+        const keep = flush ? 0 : HOLD;
+        if (buffer.length - keep > 0) {
+          out.push({ type: "content", text: buffer.slice(0, buffer.length - keep) });
+          buffer = buffer.slice(buffer.length - keep);
+        }
+      }
+      break;
+    }
+    return out;
+  }
+
+  for await (const ev of inner) {
+    if (ev.type === "reasoning") {
+      yield ev;
+      continue;
+    }
+    buffer += ev.text;
+    yield* drain(false);
+  }
+  yield* drain(true);
+}
+
 export class LlmService {
   private clients = new Map<string, OpenAI>();
 
@@ -303,5 +377,131 @@ export class LlmService {
         if (content) yield content;
       }
     })();
+  }
+
+  /**
+   * Rich stream: separates reasoning (chain-of-thought, e.g. DeepSeek/Qwen
+   * `reasoning_content`) from final content. CLI providers emit content only.
+   */
+  private async chatStreamEventsCli(
+    config: ModelConfig,
+    messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
+    workspacePath?: string,
+    signal?: AbortSignal
+  ): Promise<AsyncIterable<{ type: "content" | "reasoning"; text: string }>> {
+    const handler = await getCliHandler(config.provider);
+    if (!handler) {
+      throw new Error(`No CLI handler registered for provider: ${config.provider}`);
+    }
+    // Fallback to plain text streaming when the handler has no structured mode
+    if (!handler.getStreamCommand || !handler.parseStreamLine) {
+      const inner = await this.chatStreamCli(config, messages, workspacePath, signal);
+      const typed = (async function* () {
+        for await (const text of inner) {
+          yield { type: "content" as const, text };
+        }
+      })();
+      return withInlineThinking(typed);
+    }
+    // Structured CLI output (stream-json) — also run inline think-tag
+    // extraction so models that only emit tags are still covered.
+    const parseLine = handler.parseStreamLine;
+
+    const prompt = this.formatCliPrompt(messages);
+    const [cmd, baseArgs] = handler.getStreamCommand(config);
+    const args = [...baseArgs, prompt];
+    const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"], cwd: workspacePath });
+    let stderr = "";
+    const onAbort = () => {
+      child.kill("SIGTERM");
+      stderr = "Run cancelled by user";
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort);
+      }
+    }
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (data) => {
+      stderr += data;
+    });
+    child.on("error", (err: any) => {
+      if (err.code === "ENOENT" && err.syscall === "spawn") {
+        stderr = `Command '${cmd}' not found. Please install it or check your PATH.`;
+      } else {
+        stderr = `Failed to spawn ${cmd}: ${err.message}`;
+      }
+    });
+    child.stdin.end();
+
+    const enrich = this.enrichCliError.bind(this);
+    const structured = (async function* () {
+      let lineBuffer = "";
+      try {
+        for await (const chunk of child.stdout) {
+          if (signal?.aborted) break;
+          lineBuffer += chunk.toString();
+          let nl: number;
+          while ((nl = lineBuffer.indexOf("\n")) !== -1) {
+            const line = lineBuffer.slice(0, nl).trim();
+            lineBuffer = lineBuffer.slice(nl + 1);
+            if (!line) continue;
+            const events = parseLine(line);
+            if (events) {
+              for (const ev of events) yield ev;
+            }
+          }
+        }
+        const tail = lineBuffer.trim();
+        if (tail) {
+          const events = parseLine(tail);
+          if (events) {
+            for (const ev of events) yield ev;
+          }
+        }
+      } finally {
+        if (signal) signal.removeEventListener("abort", onAbort);
+      }
+      const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+      if (code !== 0) {
+        const details = await enrich(config, stderr, "");
+        throw new Error(`${config.provider} exited with code ${code}: ${details}`);
+      }
+    })();
+    return withInlineThinking(structured);
+  }
+
+  async chatStreamEvents(
+    config: ModelConfig,
+    messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
+    workspacePath?: string,
+    signal?: AbortSignal
+  ): Promise<AsyncIterable<{ type: "content" | "reasoning"; text: string }>> {
+    if (isCliProvider(config.provider)) {
+      return this.chatStreamEventsCli(config, messages, workspacePath, signal);
+    }
+
+    const client = this.getClient(config);
+    const body: any = {
+      model: config.modelId,
+      messages: messages as any,
+      stream: true,
+    };
+    if (config.temperature !== undefined) {
+      body.temperature = config.temperature;
+    }
+    const stream = await client.chat.completions.create(body, { signal }) as any;
+
+    const apiEvents = (async function* () {
+      for await (const chunk of stream) {
+        const delta = chunk.choices[0]?.delta;
+        const reasoning = delta?.reasoning_content ?? delta?.reasoning;
+        if (reasoning) yield { type: "reasoning" as const, text: reasoning };
+        if (delta?.content) yield { type: "content" as const, text: delta.content };
+      }
+    })();
+    return withInlineThinking(apiEvents);
   }
 }

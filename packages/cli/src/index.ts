@@ -26,6 +26,8 @@ import {
   ticketRun,
   ticketRunQueued,
   ticketReset,
+  ticketSetModel,
+  taskSetModel,
 } from "./commands/ticket.js";
 import { modelList, modelAdd, modelDefault, modelDefaultAll } from "./commands/model.js";
 import { configGet, configSet } from "./commands/config.js";
@@ -247,6 +249,25 @@ ticketCmd
   .option("--all-workspaces", "Run across all workspaces")
   .action(async (opts) =>
     ticketRunQueued(getClient(), resolveWorkspaceId(opts.workspace), Boolean(opts.allWorkspaces))
+  );
+
+ticketCmd
+  .command("model <ticketId>")
+  .description("Override the model for a ticket's workflow step")
+  .requiredOption("--step <step>", "Workflow step (spec, plan, tasks, implement)")
+  .requiredOption("--model <modelId>", "Model ID to use for this step")
+  .option("-w, --workspace <id>", "Workspace ID")
+  .action(async (ticketId, opts) =>
+    ticketSetModel(getClient(), resolveWorkspaceId(opts.workspace), ticketId, opts.step, opts.model)
+  );
+
+ticketCmd
+  .command("task-model <ticketId> <taskId>")
+  .description("Override the model for a specific task")
+  .requiredOption("--model <modelId>", "Model ID to use for this task")
+  .option("-w, --workspace <id>", "Workspace ID")
+  .action(async (ticketId, taskId, opts) =>
+    taskSetModel(getClient(), resolveWorkspaceId(opts.workspace), ticketId, taskId, opts.model)
   );
 
 // model

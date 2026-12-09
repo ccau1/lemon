@@ -20,7 +20,45 @@ function ChevronRightIcon({ className }: { className?: string }) {
   )
 }
 
-export function TasksPanel({ tasks, outdated, autoApprove, onToggleAutoApprove, ticketState, effectiveStep, columnStep, isArchived, onApprove, onStopImplement, onStartImplement, onRetryTask, onStartTaskEarly, onRegenerate, isRunning }: { tasks?: any[]; outdated?: boolean; autoApprove?: boolean; onToggleAutoApprove?: (value: boolean) => void; ticketState?: string; effectiveStep?: WorkflowStep; columnStep?: string; isArchived?: boolean; onApprove?: () => void; onStopImplement?: () => void; onStartImplement?: () => void; onRetryTask?: (taskId: string) => void; onStartTaskEarly?: (taskId: string) => void; onRegenerate?: (step: WorkflowStep) => void; isRunning?: boolean }) {
+export function TasksPanel({
+  tasks,
+  models,
+  stepModelName,
+  onUpdateTaskModel,
+  outdated,
+  autoApprove,
+  onToggleAutoApprove,
+  ticketState,
+  effectiveStep,
+  columnStep,
+  isArchived,
+  onApprove,
+  onStopImplement,
+  onStartImplement,
+  onRetryTask,
+  onStartTaskEarly,
+  onRegenerate,
+  isRunning,
+}: {
+  tasks?: any[]
+  models?: any[]
+  stepModelName?: string
+  onUpdateTaskModel?: (taskId: string, modelId: string | null) => void
+  outdated?: boolean
+  autoApprove?: boolean
+  onToggleAutoApprove?: (value: boolean) => void
+  ticketState?: string
+  effectiveStep?: WorkflowStep
+  columnStep?: string
+  isArchived?: boolean
+  onApprove?: () => void
+  onStopImplement?: () => void
+  onStartImplement?: () => void
+  onRetryTask?: (taskId: string) => void
+  onStartTaskEarly?: (taskId: string) => void
+  onRegenerate?: (step: WorkflowStep) => void
+  isRunning?: boolean
+}) {
   // === WORKFLOW PHASE ===
   // columnStep = real DB step (tasks / implement / done)
   // effectiveStep = collapsed step for tabs (always 'tasks' when at implement/done)
@@ -164,6 +202,26 @@ export function TasksPanel({ tasks, outdated, autoApprove, onToggleAutoApprove, 
                       </Tooltip>
                     )}
                     <TaskStatusBadge status={t.status} />
+                    {models && models.length > 0 && (
+                      <select
+                        value={t.model ?? ''}
+                        disabled={t.status === 'processing' || isArchived}
+                        onChange={(e) => onUpdateTaskModel?.(t.id, e.target.value || null)}
+                        className={`text-[10px] font-mono rounded px-1.5 py-0.5 border cursor-pointer transition-colors ${
+                          t.model
+                            ? 'bg-purple-50 text-purple-800 border-purple-300 font-semibold'
+                            : 'bg-white text-gray-500 border-gray-200 hover:border-gray-300'
+                        }`}
+                        title={t.model ? `Task model override: ${t.model}` : `Set model override for this task (step: ${stepModelName || 'inherited'})`}
+                      >
+                        <option value="">Default (step: {stepModelName || 'inherited'})</option>
+                        {models.map((m: any) => (
+                          <option key={m.id} value={m.name || m.id}>
+                            {m.name || m.id}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                   {t.description && t.description !== t.title && (
                     <p className="mt-1 text-xs text-gray-600 whitespace-pre-wrap line-clamp-3">
@@ -183,7 +241,7 @@ export function TasksPanel({ tasks, outdated, autoApprove, onToggleAutoApprove, 
                 </div>
               )}
               {t.status === 'processing' && t.thoughts && (
-                <div className="mt-2 ml-8 text-xs bg-indigo-50 p-2 rounded border border-indigo-100 text-indigo-900 whitespace-pre-wrap">
+                <div className="mt-2 ml-8 text-xs bg-indigo-50 p-2 rounded border border-indigo-100 text-indigo-900 whitespace-pre-wrap max-h-40 overflow-y-auto">
                   <div className="flex items-center gap-1.5 mb-1 text-indigo-600 font-medium">
                     <span className="relative flex h-2 w-2">
                       <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75" />
@@ -191,7 +249,7 @@ export function TasksPanel({ tasks, outdated, autoApprove, onToggleAutoApprove, 
                     </span>
                     Thinking...
                   </div>
-                  {t.thoughts}
+                  {t.thoughts && t.thoughts.length > 600 ? `…${t.thoughts.slice(-600)}` : t.thoughts}
                 </div>
               )}
             </li>

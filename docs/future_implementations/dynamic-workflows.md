@@ -165,12 +165,14 @@ Any agent can emit `QUESTION: ...`. Step config decides handling:
 
 ```yaml
 hitl:
-  onQuestion: pause        # pause (default) → ticket enters awaiting_input | coordinator → coordinator LLM tries to answer first
+  onQuestion: pause        # pause (default) → awaiting_input | coordinator → LLM tries to answer first | never → auto-answer "proceed with assumptions", never blocks
   steering: checkpoint     # checkpoint (default) | immediate → abort in-flight call
 ```
 
-- `pause`: ticket enters `awaiting_input`, question stored in ticket state, broadcast as `ticket:question`. User answers via `POST /tickets/:id/answer` → answer appended to the asking agent's thread → run resumes.
+- `pause`: ticket enters `awaiting_input`, question stored in ticket state, broadcast as `ticket:question`. User answers via `POST /tickets/:id/answer` → answer appended to the asking agent's thread → run resumes. The pause also fires the `ticketQuestion` integration event (fire-and-forget) so bound actions — notifications, webhooks — can alert the human.
 - `coordinator`: the coordinator (`CoordinatorService`) tries to answer from ticket context; `ANSWER:` → regeneration continues with the answer in-thread (max 2 question rounds per generation); `ESCALATE:` → falls through to `pause`.
+- `never`: the question is auto-answered with "proceed with reasonable assumptions" and generation retries; after the retry budget the step lands in `awaiting_review` for later inspection — the pipeline never blocks on input.
+- A verify loop that exhausts `maxIterations` fires `ticketVerifyIncomplete` (same fire-and-forget action path).
 
 ### Steering mid-run
 

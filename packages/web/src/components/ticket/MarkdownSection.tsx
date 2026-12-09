@@ -28,6 +28,9 @@ export interface MarkdownSectionProps {
   onCaptureScroll: (ratio: number) => void
   onMarkdownRef?: (el: HTMLDivElement | null) => void
   chatTurns?: Array<{ user: string; assistant?: string; status: 'fetching' | 'responded' | 'failed'; error?: string }>
+  pendingSuggestion?: string | null
+  onApplySuggestion?: () => void
+  onDismissSuggestion?: () => void
 }
 
 export function MarkdownSection({
@@ -51,6 +54,9 @@ export function MarkdownSection({
   onCaptureScroll,
   onMarkdownRef,
   chatTurns,
+  pendingSuggestion,
+  onApplySuggestion,
+  onDismissSuggestion,
 }: MarkdownSectionProps) {
   const [comment, setComment] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -170,6 +176,25 @@ export function MarkdownSection({
       )}
       {onSendChat && !outdated && ticketState !== 'done' && (
         <div className="mt-4 shrink-0 relative">
+          {pendingSuggestion && onApplySuggestion && onDismissSuggestion && (
+            <div className="mb-2 border border-green-300 bg-green-50 rounded p-2">
+              <div className="text-xs font-semibold uppercase text-green-700 mb-1">Suggested change</div>
+              <p className="text-sm text-gray-800 whitespace-pre-wrap mb-2">{pendingSuggestion}</p>
+              <div className="flex gap-2 items-center">
+                <button
+                  className="bg-green-600 text-white px-3 py-1 rounded text-xs disabled:opacity-50"
+                  disabled={isChatPending}
+                  onClick={onApplySuggestion}
+                >
+                  Apply change
+                </button>
+                <button className="text-gray-500 hover:text-gray-700 px-2 py-1 text-xs" onClick={onDismissSuggestion}>
+                  Dismiss
+                </button>
+                <span className="text-[10px] text-gray-400">or reply below to refine</span>
+              </div>
+            </div>
+          )}
           <textarea
             ref={textareaRef}
             rows={1}
@@ -178,7 +203,7 @@ export function MarkdownSection({
             }`}
             placeholder={
               isChatPending
-                ? 'Revising...'
+                ? 'Working...'
                 : isArchived
                 ? 'Archived'
                 : ticketState === 'awaiting_input'
@@ -189,7 +214,7 @@ export function MarkdownSection({
                 ? 'Processing...'
                 : !hasContent && lastQuestion
                 ? `Answer the AI's question...`
-                : `Comment on how to revise this ${title.toLowerCase()}...`
+                : 'Ask a question or describe a change...'
             }
             value={comment}
             disabled={isBusy}

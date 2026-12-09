@@ -5,6 +5,7 @@ import { useEffect, useState, useMemo, useCallback } from 'react'
 import type { WorkflowStep } from '@lemon/shared'
 import TicketView from '../components/TicketView.tsx'
 import TeamControlBar from '../components/TeamControlBar.tsx'
+import QuestionWizard from '../components/QuestionWizard.tsx'
 
 const allSteps: WorkflowStep[] = ['spec', 'plan', 'tasks', 'implement', 'done']
 
@@ -96,6 +97,14 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
   type ChatTurn = { user: string; assistant?: string; status: 'fetching' | 'responded' | 'failed'; error?: string }
   const [chatTurns, setChatTurns] = useState<ChatTurn[]>([])
   const [pendingTurn, setPendingTurn] = useState<{ user: string; status: 'fetching' | 'failed'; error?: string } | null>(null)
+  const [wizardOpen, setWizardOpen] = useState(false)
+  const [suggestionHandledFor, setSuggestionHandledFor] = useState<string | null>(null)
+
+  function extractSuggestion(content: string): { answer: string; suggestion?: string } {
+    const m = content.match(/SUGGESTION:\s*([\s\S]+)$/i)
+    if (!m) return { answer: content }
+    return { answer: content.slice(0, m.index).trim(), suggestion: m[1].trim() }
+  }
 
   const { data: threadData } = useQuery({
     queryKey: ['ticketThread', workspaceId, ticketId, activeTab],
@@ -116,6 +125,11 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
     queryFn: () => api.getTicketActivity(workspaceId, ticketId),
     enabled: !!workspaceId && !!ticketId,
     refetchInterval: isActive ? 2000 : false,
+  })
+
+  const { data: models = [] } = useQuery({
+    queryKey: ['models'],
+    queryFn: api.getModels,
   })
   const feed = useMemo(() => {
     const msgs = (activityData?.thread || []).map((m: any) => ({ kind: 'message' as const, ts: m.createdAt || '', msg: m }))
@@ -140,6 +154,18 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
     }
     setChatTurns(turns)
   }, [threadData])
+
+  // Suggested-change card is derived from the thread so it survives refresh;
+  // dismiss/apply only hides it until a new suggestion arrives.
+  const lastAssistantMsg = useMemo(() => {
+    const msgs = (threadData?.thread || []).filter((m: any) => m.role === 'assistant')
+    return msgs[msgs.length - 1] as any | undefined
+  }, [threadData])
+  const pendingSuggestion = useMemo(() => {
+    if (!lastAssistantMsg?.content) return null
+    if (suggestionHandledFor && lastAssistantMsg.createdAt === suggestionHandledFor) return null
+    return extractSuggestion(lastAssistantMsg.content).suggestion ?? null
+  }, [lastAssistantMsg, suggestionHandledFor])
 
   const regenerate = useMutation({
     mutationFn: ({ step }: { step: WorkflowStep }) => api.regenerateTicket(workspaceId, ticketId, step),
@@ -309,16 +335,56 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
     },
   })
 
+  const openInIde = useMutation({
+    mutationFn: () => api.openWorkspaceInIde(workspaceId),
+    onSuccess: () => setActionError(''),
+    onError: (err: any) => setActionError(err?.message || 'Failed to open IDE'),
+  })
+
+  const updateStepModel = useMutation({
+    mutationFn: ({ step, modelId }: { step: string; modelId: string | null }) => {
+      const current = (data?.ticket?.models || {}) as Record<string, string>
+      const nextModels = { ...current }
+      if (modelId) {
+        nextModels[step] = modelId
+        if (step === 'tasks') {
+          nextModels['implement'] = modelId
+        }
+      } else {
+        delete nextModels[step]
+        if (step === 'tasks') {
+          delete nextModels['implement']
+        }
+      }
+      return api.updateTicket(workspaceId, ticketId, { models: nextModels })
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ticketDetails', workspaceId, ticketId] })
+      queryClient.invalidateQueries({ queryKey: ['tickets'] })
+    },
+  })
+
+  const updateTaskModel = useMutation({
+    mutationFn: ({ taskId, modelId }: { taskId: string; modelId: string | null }) => {
+      return api.updateTask(workspaceId, ticketId, taskId, { model: modelId })
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ticketDetails', workspaceId, ticketId] })
+    },
+  })
+
 
   const chat = useMutation({
-    mutationFn: (message: string) =>
-      api.chatTicket(workspaceId, ticketId, { step: expandedTab || activeTab, messages: [{ role: 'user', content: message }], revise: true }),
+    mutationFn: ({ message, revise }: { message: string; revise: boolean }) =>
+      api.chatTicket(workspaceId, ticketId, { step: expandedTab || activeTab, messages: [{ role: 'user', content: message }], revise }),
     onSuccess: (res) => {
+      setPendingTurn(null)
+      const { answer } = extractSuggestion(res.content)
       setChatTurns((prev) => {
         const next = [...prev]
         const last = next[next.length - 1]
         if (last) {
-          last.assistant = res.content
+          last.assistant = answer
           last.status = 'responded'
         }
         return next
@@ -326,8 +392,11 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
       refetch()
       queryClient.invalidateQueries({ queryKey: ['ticketDetails', workspaceId, ticketId] })
       queryClient.invalidateQueries({ queryKey: ['ticketThread', workspaceId, ticketId, activeTab] })
+      queryClient.invalidateQueries({ queryKey: ['ticketActivity', workspaceId, ticketId] })
+      queryClient.invalidateQueries({ queryKey: ['ticketActivityEvents', workspaceId, ticketId] })
     },
     onError: (err: any) => {
+      setPendingTurn((p) => (p ? { ...p, status: 'failed', error: err?.message || 'Failed' } : p))
       setChatTurns((prev) => {
         const next = [...prev]
         const last = next[next.length - 1]
@@ -350,6 +419,16 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
     },
     onError: (err: any) => {
       setPendingTurn((p) => (p ? { ...p, status: 'failed', error: err?.message || 'Failed to send answer' } : p))
+    },
+  })
+
+  const answerQuestionsBatch = useMutation({
+    mutationFn: (answers: Array<{ question: string; answer: string }>) => api.answerTicketQuestions(workspaceId, ticketId, answers),
+    onSuccess: () => {
+      setWizardOpen(false)
+      queryClient.invalidateQueries({ queryKey: ['ticketDetails', workspaceId, ticketId] })
+      queryClient.invalidateQueries({ queryKey: ['ticketActivity', workspaceId, ticketId] })
+      queryClient.invalidateQueries({ queryKey: ['tickets'] })
     },
   })
 
@@ -381,7 +460,17 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
     }
     const nextTurns: ChatTurn[] = [...chatTurns, { user: message, status: 'fetching' }]
     setChatTurns(nextTurns)
-    chat.mutate(message)
+    setPendingTurn({ user: message, status: 'fetching' })
+    chat.mutate({ message, revise: false })
+  }
+
+  const handleApplySuggestion = () => {
+    if (!pendingSuggestion) return
+    const instruction = pendingSuggestion
+    setSuggestionHandledFor(lastAssistantMsg?.createdAt ?? null)
+    setChatTurns((prev) => [...prev, { user: `Apply: ${instruction}`, status: 'fetching' }])
+    setPendingTurn({ user: `Apply: ${instruction}`, status: 'fetching' })
+    chat.mutate({ message: instruction, revise: true })
   }
 
 
@@ -403,7 +492,9 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
         workspaceId={workspaceId}
         ticketId={ticketId}
         pendingQuestion={(data as any).pendingQuestion}
+        pendingQuestions={(data as any).pendingQuestions}
         ticketState={data.ticket?.state}
+        onOpenWizard={() => setWizardOpen(true)}
       />
       <TicketView
         ticket={data.ticket}
@@ -420,6 +511,9 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
         chatTurns={chatTurns}
         activity={feed}
         pendingTurn={pendingTurn}
+        pendingSuggestion={pendingSuggestion}
+        onApplySuggestion={handleApplySuggestion}
+        onDismissSuggestion={() => setSuggestionHandledFor(lastAssistantMsg?.createdAt ?? null)}
         onSetTab={handleSetTab}
         onDismissError={() => {
           if (data.ticket?.errorMessage) setDismissedServerError(true)
@@ -445,11 +539,23 @@ export default function TicketContainer({ workspaceId, ticketId, onOpenWorkspace
         ticketTriggers={(data?.ticket?.triggers || {}) as Record<string, string[]>}
         triggerActions={{ ...(globalConfig?.actions || {}), ...(rawConfig?.actions || {}) }}
         onToggleTicketTrigger={(event, actionName) => updateTriggers.mutate({ event, actionName })}
+        models={models}
+        onUpdateStepModel={(step, modelId) => updateStepModel.mutate({ step, modelId })}
+        onUpdateTaskModel={(taskId, modelId) => updateTaskModel.mutate({ taskId, modelId })}
         workspacePath={workspace?.path}
         workspaceId={workspaceId}
         workspaceName={workspace?.name}
         onOpenWorkspace={onOpenWorkspace ? () => onOpenWorkspace(workspaceId) : undefined}
+        onOpenPathInIde={() => openInIde.mutate()}
       />
+      {wizardOpen && Array.isArray((data as any).pendingQuestions) && (data as any).pendingQuestions.length > 0 && (
+        <QuestionWizard
+          questions={(data as any).pendingQuestions}
+          submitting={answerQuestionsBatch.isPending}
+          onSubmit={(answers) => answerQuestionsBatch.mutate(answers)}
+          onClose={() => setWizardOpen(false)}
+        />
+      )}
       {blockedModal.open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ backgroundColor: 'rgba(0,0,0,0.4)' }} onClick={() => setBlockedModal({ open: false, reason: '' })}>
           <div className="bg-white rounded-lg shadow-xl max-w-lg w-full mx-4 p-6" onClick={(e) => e.stopPropagation()}>

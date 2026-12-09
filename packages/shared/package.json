@@ -26,13 +26,15 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "zod": "^3.24.3"
   },
   "devDependencies": {
     "typescript": "^5.8.3",
-    "@types/node": "^22.14.1"
+    "@types/node": "^22.14.1",
+    "vitest": "^4.1.4"
   }
 }

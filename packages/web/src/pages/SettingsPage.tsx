@@ -332,6 +332,7 @@ export default function SettingsPage() {
   const { data: themesData } = useQuery({ queryKey: ['themes'], queryFn: api.getThemes })
   const { data: configDefaults } = useQuery({ queryKey: ['configDefaults'], queryFn: api.getConfigDefaults })
   const { data: serverInfo } = useQuery({ queryKey: ['serverInfo'], queryFn: api.getServerInfo })
+  const { data: idesData } = useQuery({ queryKey: ['ides'], queryFn: api.getIdes })
 
   const [autoApprove, setAutoApprove] = useState<Record<string, boolean>>({})
   const [concurrency, setConcurrency] = useState(3)
@@ -543,6 +544,25 @@ export default function SettingsPage() {
                 )}
                 <p className="text-sm text-gray-500 mt-2">
                   Choose a built-in theme, a theme from ~/.lemon/styles/, or pick Custom file to load a local CSS directly.
+                </p>
+              </div>
+
+              <div className="bg-white p-4 rounded shadow">
+                <h2 className="font-semibold mb-3">IDE</h2>
+                <DropdownSelect
+                  className="w-full"
+                  placeholder="Auto-detect"
+                  options={[
+                    { value: 'auto', label: 'Auto-detect' },
+                    ...(idesData?.ides || []).map((i) => ({ value: i.id, label: i.name })),
+                  ]}
+                  value={config?.ide || 'auto'}
+                  onChange={(ideId) => update.mutate({ key: 'ide', value: ideId === 'auto' ? null : ideId })}
+                />
+                <p className="text-sm text-gray-500 mt-2">
+                  IDE used when clicking a workspace path. Auto-detect reads repo markers
+                  (.idea, .vscode, .zed, .fleet, Xcode projects) and falls back to the first installed IDE.
+                  Override per workspace via .lemon/workspace.yaml.
                 </p>
               </div>
 
