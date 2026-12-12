@@ -4,9 +4,10 @@ export function resolveGrokCmdAndArgs(modelId?: string): [string, string[]] {
   if (!modelId || modelId === "grok") {
     return ["grok", []];
   }
-  if (modelId.includes(":")) {
-    const [cmd, model] = modelId.split(":", 2);
-    return [cmd, model ? ["-m", model] : []];
+  const separator = modelId.indexOf(":", /^[a-zA-Z]:[\\/]/.test(modelId) ? 2 : 0);
+  if (separator > 1) {
+    const model = modelId.slice(separator + 1);
+    return [modelId.slice(0, separator), model ? ["-m", model] : []];
   }
   if (modelId.startsWith("grok-")) {
     return ["grok", ["-m", modelId]];

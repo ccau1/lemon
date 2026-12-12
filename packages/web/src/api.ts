@@ -214,6 +214,8 @@ export const api = {
     }),
 
   getModels: () => fetchJson("/api/models"),
+  getCliModelCatalog: (provider: string, signal?: AbortSignal) =>
+    fetchJson(`/api/models/catalog/${encodeURIComponent(provider)}`, { signal }) as Promise<Array<{ id: string; name: string }>>,
   createModel: (body: Record<string, unknown>) =>
     fetchJson("/api/models", { method: "POST", body: JSON.stringify(body) }),
   updateModel: (id: string, body: Record<string, unknown>) =>

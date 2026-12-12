@@ -6,5 +6,6 @@ export const geminiCliProvider = {
   name: "Gemini CLI",
   category: "cli" as const,
   defaultCommand: "gemini",
+  discoversModels: true,
   icon: geminiProvider.icon,
 } satisfies ProviderDefinition;

@@ -36,6 +36,10 @@ export const actionRuns = sqliteTable("action_runs", {
   status: text("status").notNull().default("pending"),
   response: text("response").notNull(),
   createdAt: text("created_at").notNull(),
+  actionType: text("action_type").default("llm"),
+  errorMessage: text("error_message"),
+  stageIndex: integer("stage_index").default(0),
+  stageTotal: integer("stage_total").default(1),
 });
 
 export const stepRuns = sqliteTable("step_runs", {

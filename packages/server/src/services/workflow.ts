@@ -1624,6 +1624,16 @@ export class WorkflowEngine {
       return true;
     }
     let taskItems = readTasks(ws.path, ticket.id) ?? [];
+    if (taskItems.some((task) => task.status === "error")) {
+      const inFlight = this.getProcessingTaskIds(ticket.id);
+      const hasActiveProcessing = taskItems.some(
+        (task) => inFlight.has(task.id) && task.status === "processing"
+      );
+      if (!hasActiveProcessing) {
+        await this.setAwaitingReview(db, ticket.id, this.implementStepId(workspaceId, ticket), workspaceId);
+      }
+      return true;
+    }
     // Convert pending tasks to queued when the pipeline is active
     const hasPendingTasks = taskItems.some((t) => t.status === "pending");
     if (hasPendingTasks) {

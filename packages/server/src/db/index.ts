@@ -46,7 +46,11 @@ export function getWorkspaceDb(dataDir: string, workspaceId: string): DB {
       ticket_id TEXT,
       status TEXT NOT NULL DEFAULT 'pending',
       response TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      action_type TEXT DEFAULT 'llm',
+      error_message TEXT,
+      stage_index INTEGER DEFAULT 0,
+      stage_total INTEGER DEFAULT 1
     );
 
     CREATE TABLE IF NOT EXISTS event_action_linkages (
@@ -85,6 +89,18 @@ export function getWorkspaceDb(dataDir: string, workspaceId: string): DB {
   }
   if (!actionRunColumns.some((c) => c.name === "status")) {
     sqlite.exec("ALTER TABLE action_runs ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'");
+  }
+  if (!actionRunColumns.some((c) => c.name === "action_type")) {
+    sqlite.exec("ALTER TABLE action_runs ADD COLUMN action_type TEXT DEFAULT 'llm'");
+  }
+  if (!actionRunColumns.some((c) => c.name === "error_message")) {
+    sqlite.exec("ALTER TABLE action_runs ADD COLUMN error_message TEXT");
+  }
+  if (!actionRunColumns.some((c) => c.name === "stage_index")) {
+    sqlite.exec("ALTER TABLE action_runs ADD COLUMN stage_index INTEGER DEFAULT 0");
+  }
+  if (!actionRunColumns.some((c) => c.name === "stage_total")) {
+    sqlite.exec("ALTER TABLE action_runs ADD COLUMN stage_total INTEGER DEFAULT 1");
   }
 
   // Migrate existing DBs: ensure event_action_linkages has all required columns

@@ -5,9 +5,6 @@ import type { ModelConfig } from '@lemon/shared'
 import { providers, isCliProvider } from '@lemon/shared'
 import type { ProviderId, ProviderDefinition } from '@lemon/shared'
 
-function getDefaultCommand(id: string): string | undefined {
-  return (providers.find((p) => p.id === id) as ProviderDefinition | undefined)?.defaultCommand
-}
 import {
   DndContext,
   closestCenter,
@@ -242,6 +239,9 @@ function Modal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         className="bg-white rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
@@ -284,6 +284,28 @@ function ModelWizard({
   )
   const [error, setError] = useState<string | null>(null)
   const [providerSearch, setProviderSearch] = useState('')
+  const [manualOverride, setManualOverride] = useState<boolean | null>(null)
+  const [nameEdited, setNameEdited] = useState(isEdit)
+  const definition: ProviderDefinition | undefined = providers.find((p) => p.id === provider)
+  const cli = isCliProvider(provider)
+  const defaultCommand = definition?.defaultCommand
+  const hasPicker = definition?.discoversModels || !!definition?.supportedModels?.length
+  const catalog = useQuery({
+    queryKey: ['cli-model-catalog', provider],
+    queryFn: ({ signal }) => api.getCliModelCatalog(provider, signal),
+    enabled: step === 2 && !!definition?.discoversModels,
+    retry: false,
+  })
+  const choices = (catalog.data ?? definition?.supportedModels?.map((id) => ({ id, name: id })) ?? [])
+    .map(({ id, name }) => ({
+      id: provider === 'gemini-cli' && !id.startsWith('gemini-')
+        ? `gemini:${id}`
+        : provider === 'kimi-code-cli' || provider === 'grok-cli' || provider === 'claude-code-cli'
+          ? `${defaultCommand}:${id}` : id,
+      name,
+    }))
+    .filter(({ id }) => id !== defaultCommand)
+  const manual = manualOverride ?? (command !== defaultCommand && !choices.some(({ id }) => id === command))
 
   useEffect(() => {
     const trimmedName = name.trim()
@@ -299,10 +321,8 @@ function ModelWizard({
   }
 
   const handleSave = () => {
-    if (error || !name.trim()) return
-    const modelId = isCliProvider(provider) && command.trim()
-      ? command.trim()
-      : deriveModelId(name, existingModels, editingModel?.id)
+    if (error || !name.trim() || (cli && !command.trim())) return
+    const modelId = cli ? command.trim() : deriveModelId(name, existingModels, editingModel?.id)
     const body: Record<string, unknown> = {
       name: name.trim(),
       provider,
@@ -338,7 +358,9 @@ function ModelWizard({
                     onClick={() => {
                       setProvider(p.id)
                       setName(generateUniqueName(p.name, existingModels))
-                      setCommand(getDefaultCommand(p.id) ?? '')
+                      setCommand('defaultCommand' in p ? p.defaultCommand : '')
+                      setManualOverride(null)
+                      setNameEdited(false)
                       setStep(2)
                     }}
                     className="flex flex-col items-center justify-center gap-2 px-4 py-6 rounded border border-gray-200 hover:border-indigo-600 hover:bg-indigo-50 transition"
@@ -366,29 +388,81 @@ function ModelWizard({
                   error ? 'border-red-500' : 'border-gray-300'
                 }`}
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  setName(e.target.value)
+                  setNameEdited(true)
+                }}
               />
               {error && (
                 <p className="text-red-500 text-xs mt-1">{error}</p>
               )}
             </div>
-            {isCliProvider(provider) && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Command
-                </label>
-                <input
-                  className="border px-3 py-2 rounded w-full border-gray-300 bg-white text-gray-900 font-mono"
-                  value={command}
-                  onChange={(e) => setCommand(e.target.value)}
-                  placeholder={getDefaultCommand(provider) ?? 'cli-binary'}
-                />
-                <p className="text-xs text-gray-500 mt-1">
-                  CLI binary to spawn. Must be on the server's PATH.
-                </p>
-              </div>
+            {cli && (
+                <div>
+                  <label htmlFor="cli-model-selection" className="block text-sm font-medium text-gray-700 mb-1">
+                    {hasPicker ? 'Model' : 'Command'}
+                  </label>
+                  {hasPicker ? (
+                    <div className="space-y-2">
+                      <select
+                        id="cli-model-selection"
+                        className="border px-3 py-2 rounded w-full border-gray-300 bg-white text-gray-900 font-mono"
+                        value={manual ? '' : command}
+                        onChange={(e) => {
+                          const id = e.target.value
+                          setManualOverride(id === '')
+                          setCommand(id)
+                          if (id && !nameEdited) {
+                            const base = choices.find((model) => model.id === id)?.name ?? definition?.name ?? id
+                            setName(generateUniqueName(base, existingModels))
+                          }
+                        }}
+                      >
+                        <option value={defaultCommand}>CLI default</option>
+                        {choices.map(({ id, name }) => (
+                          <option key={id} value={id}>{name}</option>
+                        ))}
+                        <option value="">Enter manually...</option>
+                      </select>
+                      {manual && (
+                        <input
+                          aria-label="Manual model ID or command"
+                          className="border px-3 py-2 rounded w-full border-gray-300 bg-white text-gray-900 font-mono"
+                          value={command}
+                          onChange={(e) => setCommand(e.target.value)}
+                          placeholder={definition?.discoversModels ? `${defaultCommand}:model-id` : 'Model ID or binary path'}
+                        />
+                      )}
+                      {definition?.discoversModels && catalog.isPending && (
+                        <p role="status" className="text-xs text-gray-500">Loading models from CLI...</p>
+                      )}
+                      {catalog.isSuccess && choices.length === 0 && (
+                        <p role="status" className="text-xs text-amber-700">CLI returned no selectable models. You can enter a model manually.</p>
+                      )}
+                      {catalog.isError && (
+                        <p role="alert" className="text-xs text-amber-700">
+                          {catalog.error.message} You can still enter a model manually.{' '}
+                          <button type="button" onClick={() => void catalog.refetch()} className="underline">Retry</button>
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <input
+                        id="cli-model-selection"
+                        className="border px-3 py-2 rounded w-full border-gray-300 bg-white text-gray-900 font-mono"
+                        value={command}
+                        onChange={(e) => setCommand(e.target.value)}
+                        placeholder={defaultCommand ?? 'cli-binary'}
+                      />
+                      <p className="text-xs text-gray-500 mt-1">
+                        CLI binary to spawn. Must be on the server's PATH.
+                      </p>
+                    </>
+                  )}
+                </div>
             )}
-            {!isCliProvider(provider) && (
+            {!cli && (
               <>
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">
@@ -450,7 +524,7 @@ function ModelWizard({
             {step === 2 && (
               <button
                 onClick={handleSave}
-                disabled={!!error || !name.trim()}
+                disabled={!!error || !name.trim() || (cli && !command.trim())}
                 className="bg-indigo-600 text-white px-4 py-2 rounded disabled:opacity-50"
               >
                 {isEdit ? 'Save Changes' : 'Add Model'}

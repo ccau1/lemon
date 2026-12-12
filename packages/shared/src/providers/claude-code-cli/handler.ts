@@ -1,17 +1,39 @@
 import type { CliHandler, CliHandlerConfig } from "../index.js";
 
+export function resolveClaudeCmdAndArgs(modelId?: string): [string, string[]] {
+  if (!modelId || modelId === "claude") {
+    return ["claude", []];
+  }
+  const separator = modelId.indexOf(":", /^[a-zA-Z]:[\\/]/.test(modelId) ? 2 : 0);
+  if (separator > 1) {
+    const model = modelId.slice(separator + 1);
+    return [modelId.slice(0, separator), model ? ["--model", model] : []];
+  }
+  if (/[\\/]/.test(modelId)) {
+    return [modelId, []];
+  }
+  if (modelId === "default") return ["claude", []];
+  if (/^(sonnet|opus|haiku|opusplan)(\[1m\])?$/.test(modelId) ||
+      /^claude-(\d|opus-|sonnet-|haiku-|fable-)/.test(modelId)) {
+    return ["claude", ["--model", modelId]];
+  }
+  return [modelId, []];
+}
+
 export const claudeCodeCliHandler: CliHandler = {
   getCommand(config: CliHandlerConfig): [string, string[]] {
     // --dangerously-skip-permissions: auto-approve all file/shell operations
     // -p: non-interactive print mode (prompt passed as the following arg)
-    return [config.modelId, ["--dangerously-skip-permissions", "-p"]];
+    const [cmd, modelArgs] = resolveClaudeCmdAndArgs(config.modelId);
+    return [cmd, ["--dangerously-skip-permissions", ...modelArgs, "-p"]];
   },
 
   getStreamCommand(config: CliHandlerConfig): [string, string[]] {
     // stream-json emits NDJSON: assistant messages (text/thinking blocks),
     // stream_event deltas, and a final result object. --verbose is required
     // for stream-json in print mode.
-    return [config.modelId, ["--dangerously-skip-permissions", "-p", "--output-format", "stream-json", "--verbose"]];
+    const [cmd, modelArgs] = resolveClaudeCmdAndArgs(config.modelId);
+    return [cmd, ["--dangerously-skip-permissions", ...modelArgs, "-p", "--output-format", "stream-json", "--verbose"]];
   },
 
   parseStreamLine(line) {

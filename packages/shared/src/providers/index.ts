@@ -5,6 +5,7 @@ import { claudeCodeCliProvider } from "./claude-code-cli/index.js";
 import { kimiCodeCliProvider } from "./kimi-code-cli/index.js";
 import { geminiCliProvider } from "./gemini-cli/index.js";
 import { grokCliProvider } from "./grok-cli/index.js";
+import { copilotCliProvider } from "./copilot-cli/index.js";
 import { ollamaProvider } from "./ollama/index.js";
 import { qwenProvider } from "./qwen/index.js";
 import { geminiProvider } from "./gemini/index.js";
@@ -28,6 +29,8 @@ export interface ProviderDefinition {
   category: "api" | "cli";
   icon: string;
   defaultCommand?: string;
+  supportedModels?: readonly string[];
+  discoversModels?: boolean;
 }
 
 export const providers = [
@@ -38,6 +41,7 @@ export const providers = [
   kimiCodeCliProvider,
   geminiCliProvider,
   grokCliProvider,
+  copilotCliProvider,
   ollamaProvider,
   qwenProvider,
   geminiProvider,
@@ -51,6 +55,7 @@ export {
   kimiCodeCliProvider,
   geminiCliProvider,
   grokCliProvider,
+  copilotCliProvider,
   ollamaProvider,
   qwenProvider,
   geminiProvider,

@@ -4,9 +4,10 @@ export function resolveGeminiCmdAndArgs(modelId?: string): [string, string[]] {
   if (!modelId || modelId === "gemini" || modelId === "auto") {
     return ["gemini", []];
   }
-  if (modelId.includes(":")) {
-    const [cmd, model] = modelId.split(":", 2);
-    return [cmd, model ? ["-m", model] : []];
+  const separator = modelId.lastIndexOf(":");
+  if (separator > 1) {
+    const model = modelId.slice(separator + 1);
+    return [modelId.slice(0, separator), model ? ["-m", model] : []];
   }
   if (modelId.startsWith("gemini-")) {
     return ["gemini", ["-m", modelId]];

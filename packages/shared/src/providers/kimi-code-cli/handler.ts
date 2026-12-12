@@ -1,5 +1,17 @@
 import type { CliHandler, CliHandlerConfig } from "../index.js";
 
+export function resolveKimiCmdAndArgs(modelId: string): [string, string[]] {
+  const separator = modelId.indexOf(":", /^[a-zA-Z]:[\\/]/.test(modelId) ? 2 : 0);
+  if (separator <= 1) return [modelId, []];
+  const cmd = modelId.slice(0, separator);
+  const model = modelId.slice(separator + 1);
+  if (!model) return [cmd, []];
+  if (model.endsWith(",thinking")) {
+    return [cmd, ["--model", model.slice(0, -",thinking".length), "--thinking"]];
+  }
+  return [cmd, ["--model", model, "--no-thinking"]];
+}
+
 function parseAssistantLine(line: string) {
   try {
     const obj = JSON.parse(line);
@@ -31,12 +43,14 @@ export const kimiCodeCliHandler: CliHandler = {
     //          (equivalent to --print --output-format text --final-message-only)
     // --yolo: explicit auto-approval (safeguards against config overriding the CLI flag)
     // --prompt: pass prompt text explicitly so it never gets parsed as a flag
-    return [config.modelId, ["--quiet", "--yolo", "--prompt"]];
+    const [cmd, modelArgs] = resolveKimiCmdAndArgs(config.modelId);
+    return [cmd, ["--quiet", "--yolo", ...modelArgs, "--prompt"]];
   },
 
   getStreamCommand(config: CliHandlerConfig): [string, string[]] {
     // stream-json emits NDJSON assistant messages with think/text blocks
-    return [config.modelId, ["--print", "--output-format", "stream-json", "--yolo", "--prompt"]];
+    const [cmd, modelArgs] = resolveKimiCmdAndArgs(config.modelId);
+    return [cmd, ["--print", "--output-format", "stream-json", "--yolo", ...modelArgs, "--prompt"]];
   },
 
   parseStreamLine(line) {

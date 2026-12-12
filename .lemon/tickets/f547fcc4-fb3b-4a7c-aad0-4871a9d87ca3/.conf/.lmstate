@@ -1,6 +1,6 @@
 {
-  "errorStep": "implement",
-  "errorMessage": "kimi-code-cli exited with code 75: \nTo resume this session: kimi -r fe2fbdf7-5a1e-4545-ac30-c08fd8ffacbf\n\n\nDetails from kimi logs:\nRetrying step for the 1 time (last error: APIStatusError: Error code: 429 - {'error': {'message': \"You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota\", 'type': 'exceeded_current_quota_error'}}). Waiting 0.31302701569843394 seconds.\nRetrying step for the 2 time (last error: APIStatusError: Error code: 429 - {'error': {'message': \"You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota\", 'type': 'exceeded_current_quota_error'}}). Waiting 1.0248872446448094 seconds.\nAgent step 4 failed: APIStatusError: Error code: 429 - {'error': {'message': \"You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota\", 'type': 'exceeded_current_quota_error'}}",
+  "errorStep": null,
+  "errorMessage": null,
   "forceStep": null,
   "outdatedSteps": [
     "done"

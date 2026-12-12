@@ -1,8 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { providerIds } from "@lemon/shared";
+import { providerIds, providers } from "@lemon/shared";
 import type { ModelRegistry } from "../config/model-registry.js";
 import type { LlmService } from "../services/llm.js";
+import { listCliModels, subscriptionCliProviders } from "../services/cli-model-catalog.js";
 
 const createSchema = z.object({
   name: z.string().min(1),
@@ -19,6 +20,23 @@ export async function modelRoutes(
 ) {
   fastify.get("/models", async () => {
     return registry.list();
+  });
+
+  fastify.get("/models/catalog/:provider", async (request, reply) => {
+    const params = z.object({ provider: z.enum(subscriptionCliProviders) }).safeParse(request.params);
+    if (!params.success) {
+      return reply.status(404).send({ error: "Model discovery is not supported for this provider." });
+    }
+    try {
+      return await listCliModels(params.data.provider);
+    } catch (err) {
+      const code = err instanceof Error && "code" in err ? err.code : undefined;
+      request.log.warn({ provider: params.data.provider, code }, "CLI model discovery failed");
+      const cli = providers.find((provider) => provider.id === params.data.provider)?.name ?? params.data.provider;
+      return reply.status(503).send({
+        error: `Could not load ${cli} models. Check that an up-to-date CLI is on Lemon server's PATH and signed in.`,
+      });
+    }
   });
 
   fastify.post("/models/:id/test", async (request, reply) => {
